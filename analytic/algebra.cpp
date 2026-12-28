@@ -1,0 +1,416 @@
+// Exact arithmetic and independent differential checks over Q(x,y), FLINT 3.
+#include <bits/stdc++.h>
+#include <flint/fmpz.h>
+#include <flint/fmpz_mpoly.h>
+#include <flint/fmpz_mpoly_q.h>
+#include <flint/nmod.h>
+using namespace std;
+static fmpz_mpoly_ctx_t ctx;
+static const char *names[] = {"x", "y"};
+static void require(bool ok, string why) {
+  if (!ok)
+    throw runtime_error(why);
+}
+struct Q {
+  fmpz_mpoly_q_t z;
+  Q(long n = 0) {
+    fmpz_mpoly_q_init(z, ctx);
+    fmpz_mpoly_q_set_si(z, n, ctx);
+  }
+  Q(const Q &b) : Q() { fmpz_mpoly_q_set(z, b.z, ctx); }
+  Q(Q &&b) noexcept : Q() { fmpz_mpoly_q_swap(z, b.z, ctx); }
+  Q &operator=(Q b) {
+    fmpz_mpoly_q_swap(z, b.z, ctx);
+    return *this;
+  }
+  ~Q() { fmpz_mpoly_q_clear(z, ctx); }
+  bool zero() const { return fmpz_mpoly_q_is_zero(z, ctx); }
+  Q inverse() const {
+    require(!zero(), "inverse of zero");
+    Q r;
+    fmpz_mpoly_q_inv(r.z, z, ctx);
+    return r;
+  }
+  Q derivative(int axis) const {
+    Q n, d, den;
+    fmpz_mpoly_derivative(&n.z->num, &z->num, axis, ctx);
+    fmpz_mpoly_derivative(&d.z->num, &z->den, axis, ctx);
+    fmpz_mpoly_set(&den.z->num, &z->den, ctx);
+    return (n - (*this) * d) * den.inverse();
+  }
+  friend Q operator+(const Q &a, const Q &b) {
+    Q r;
+    fmpz_mpoly_q_add(r.z, a.z, b.z, ctx);
+    return r;
+  }
+  friend Q operator-(const Q &a, const Q &b) {
+    Q r;
+    fmpz_mpoly_q_sub(r.z, a.z, b.z, ctx);
+    return r;
+  }
+  friend Q operator*(const Q &a, const Q &b) {
+    Q r;
+    fmpz_mpoly_q_mul(r.z, a.z, b.z, ctx);
+    return r;
+  }
+  string str() const {
+    auto show = [](auto p) {
+      char *t = fmpz_mpoly_get_str_pretty(p, names, ctx);
+      require(t, "FLINT conversion failed");
+      string s = t;
+      flint_free(t);
+      s.erase(remove(s.begin(), s.end(), ' '), s.end());
+      return s;
+    };
+    return show(&z->num) + "\t" + show(&z->den);
+  }
+  size_t length() const { return z->num.length + z->den.length; }
+};
+using Row = map<int, Q>;
+using Matrix = vector<Row>;
+void put(Row &r, int j, Q v) {
+  if (v.zero())
+    return;
+  auto it = r.find(j);
+  if (it == r.end())
+    r.emplace(j, move(v));
+  else {
+    it->second = it->second + v;
+    if (it->second.zero())
+      r.erase(it);
+  }
+}
+void add(Row &r, const Row &b, const Q &factor) {
+  if (factor.zero())
+    return;
+  for (auto &[j, x] : b)
+    put(r, j, x * factor);
+}
+void save(const string &path, const Matrix &A) {
+  ofstream f(path);
+  f << "row\tcolumn\tnumerator\tdenominator\n";
+  for (size_t i = 0; i < A.size(); i++)
+    for (auto &[j, x] : A[i])
+      if (!x.zero())
+        f << i << '\t' << j << '\t' << x.str() << '\n';
+  f.close();
+  require(bool(f), "matrix output failed");
+}
+struct Node {
+  char op;
+  int a, b;
+};
+Matrix direct(int rows, size_t limit) {
+  ifstream f("circuit.txt");
+  size_t n, m;
+  require(bool(f >> n >> m), "missing circuit");
+  vector<Node> nodes(n);
+  vector<int> use(n);
+  vector<Q> q(n);
+  for (auto &[op, a, b] : nodes) {
+    require(bool(f >> op >> a >> b), "missing instruction");
+    if (op == 'c' || op == 'x' || op == 'y')
+      continue;
+    ++use.at(a);
+    if (op != '/')
+      ++use.at(b);
+  }
+  vector<array<int, 3>> results(m);
+  for (auto &[r, c, i] : results) {
+    require(bool(f >> r >> c >> i), "missing output");
+    ++use.at(i);
+  }
+  size_t peak = 0;
+  for (size_t k = 0; k < n; k++) {
+    auto [op, a, b] = nodes[k];
+    switch (op) {
+    case 'x':
+    case 'y':
+      fmpz_mpoly_q_gen(q[k].z, op == 'y', ctx);
+      continue;
+    case 'c':
+      q[k] = Q(a);
+      continue;
+    case '+':
+      q[k] = q.at(a) + q.at(b);
+      break;
+    case '-':
+      q[k] = q.at(a) - q.at(b);
+      break;
+    case '*':
+      q[k] = q.at(a) * q.at(b);
+      break;
+    case '/':
+      q[k] = q.at(a).inverse();
+      break;
+    default:
+      throw runtime_error("unknown opcode");
+    }
+    if (!--use[a])
+      q[a] = Q();
+    if (op != '/' && !--use[b])
+      q[b] = Q();
+    peak = max(peak, q[k].length());
+    if (limit && peak > limit)
+      throw runtime_error("intermediate polynomial limit");
+  }
+  Matrix out(rows);
+  for (auto [r, c, i] : results)
+    out.at(r)[c] = q.at(i);
+  cerr << "direct nodes " << n << " peak terms " << peak << endl;
+  return out;
+}
+Matrix firefly(int rows) {
+  ifstream f("firefly.txt");
+  require(bool(f), "missing FireFly output");
+  string record;
+  Matrix out(rows);
+  int i, j, n = 0;
+  while (getline(f, record, ';')) {
+    if (record.find_first_not_of(" \r\n\t") == string::npos)
+      continue;
+    record.erase(remove_if(record.begin(), record.end(),
+                           [](char c) { return isspace(c); }),
+                 record.end());
+    size_t k = record.find('=');
+    require(k != string::npos &&
+                sscanf(record.c_str(), " A_%d_%d", &i, &j) == 2,
+            "bad FireFly name");
+    Q q;
+    require(fmpz_mpoly_q_set_str_pretty(q.z, record.c_str() + k + 1, names,
+                                        ctx) == 0,
+            "bad FireFly fraction at " + to_string(i) + "," + to_string(j));
+    require(out.at(i).emplace(j, move(q)).second, "duplicate output");
+    n++;
+  }
+  ifstream trace("circuit.txt");
+  int ops, expected;
+  require(bool(trace >> ops >> expected) && expected == n,
+          "incomplete FireFly output");
+  return out;
+}
+int countlines(const string &name) {
+  ifstream h(name);
+  string s;
+  int n = 0;
+  while (getline(h, s))
+    if (!s.empty())
+      ++n;
+  require(n > 0, "empty " + name);
+  return n;
+}
+static constexpr long prime = 2147483647;
+void anchor(const Matrix &A, const string &path, long x, long y) {
+  nmod_t mod;
+  nmod_init(&mod, prime);
+  mp_limb_t pt[2] = {(mp_limb_t)x, (mp_limb_t)y};
+  auto eval = [&](const Q &v) -> long {
+    auto a = fmpz_mpoly_evaluate_all_nmod(&v.z->num, pt, ctx, mod);
+    auto b = fmpz_mpoly_evaluate_all_nmod(&v.z->den, pt, ctx, mod);
+    require(b != 0, "pole at validation point");
+    return nmod_div(a, b, mod);
+  };
+  map<pair<int, int>, array<long, 3>> reference;
+  ifstream f(path);
+  int i, j;
+  long v, u, w;
+  while (f >> i >> j >> v >> u >> w)
+    reference[{i, j}] = {v, u, w};
+  require(f.eof() && !reference.empty(), "missing modular control");
+  for (int k = 0; k < int(A.size()); k++)
+    for (const auto &[l, b] : A[k]) {
+      auto key = make_pair(k, l);
+      array<long, 3> z{eval(b), eval(b.derivative(0)), eval(b.derivative(1))};
+      require(reference.count(key) && reference.at(key) == z,
+              "jet mismatch at " + to_string(k) + "," + to_string(l));
+      reference.erase(key);
+    }
+  require(reference.empty(), "missing nonzero coefficients");
+  cerr << "checked numerical values and first derivatives " << x << " " << y
+       << endl;
+}
+Row derivative(const Row &r, int d) {
+  Row u;
+  for (const auto &[j, v] : r)
+    put(u, j, v.derivative(d));
+  return u;
+}
+Row covariant(const Row &r, const Matrix &A, int n, int d) {
+  Row u = derivative(r, d);
+  for (const auto &[j, v] : r)
+    add(u, A.at(j + d * n), v);
+  return u;
+}
+void probes(const Matrix &A, int n, int m) {
+  map<int, Row> independent;
+  for (int t = 0; t < m; t++) {
+    int i = 2 * n + 3 * t;
+    require(!A.at(i).empty(), "zero input");
+    Row image = A.at(i);
+    while (!image.empty()) {
+      auto [j, v] = *image.begin();
+      auto found = independent.find(j);
+      if (found == independent.end()) {
+        Q f = v.inverse();
+        for (auto &[k, c] : image)
+          c = c * f;
+        independent.emplace(j, move(image));
+        break;
+      }
+      add(image, found->second, Q() - v);
+    }
+    require(int(independent.size()) == t + 1, "dependent input images");
+    for (int d = 0; d < 2; d++) {
+      Row r = covariant(A.at(i), A, n, d);
+      add(r, A.at(i + 1 + d), -1);
+      require(r.empty(), "probe derivative mismatch");
+    }
+  }
+}
+template <class Accept> void curvature(const Matrix &A, int n, Accept accept) {
+  for (int i = 0; i < n; i++) {
+    Row r = covariant(A.at(i + n), A, n, 0);
+    Row q = covariant(A.at(i), A, n, 1);
+    add(r, q, -1);
+    if (!r.empty())
+      accept(i, move(r));
+  }
+}
+struct Relations {
+  // Rows are consequences of mixed-partial commutation. Keep exact
+  // coefficients and close their span under BOTH covariant derivatives.
+  vector<int> piv, penalty;
+  vector<Row> eq;
+  ofstream proof{"constraints.tsv"};
+  int n;
+  Relations(const Matrix &A, int count, int m) : penalty(count), n(count) {
+    ifstream g("basis.txt");
+    for (int k = 0; k < n; k++) {
+      int l;
+      g >> l;
+      penalty[k] = l * 10000;
+      for (int h = 0; h < 4 * l + l * (l - 1) / 2; h++) {
+        int a;
+        g >> a;
+        penalty[k] += a * a;
+      }
+    }
+    for (int i = 0; i < m; i++)
+      for (auto &[j, c] : A.at(2 * n + 3 * i))
+        penalty.at(j) -= 100000;
+  }
+  void reduce(Row &r) const {
+    for (size_t t = 0; t < eq.size() && !r.empty(); t++) {
+      auto it = r.find(piv[t]);
+      if (it == r.end())
+        continue;
+      Q f = Q() - it->second;
+      add(r, eq[t], f);
+    }
+  }
+  void insert(Row r, int origin, int axis) {
+    reduce(r);
+    if (r.empty())
+      return;
+    int j = r.begin()->first;
+    for (auto &[k, c] : r)
+      if (penalty[k] > penalty[j])
+        j = k;
+    Q a = r.at(j).inverse();
+    for (auto &[k, c] : r)
+      c = c * a;
+    require(int(piv.size()) < n - 1, "empty quotient");
+    for (auto &[k, c] : r)
+      proof << piv.size() << "\t" << origin << "\t" << axis << "\t" << j << "\t"
+            << k << "\t" << c.str() << "\n";
+    piv.push_back(j);
+    eq.push_back(move(r));
+    cerr << "exact constraint " << piv.size() << " pivot " << j << endl;
+  }
+};
+void certify(const Matrix &raw, int n, int m) {
+  Relations r(raw, n, m);
+  // Short consequences often eliminate local product identities first.
+  vector<pair<int, Row>> defects;
+  curvature(raw, n, [&](int i, Row q) { defects.emplace_back(i, move(q)); });
+  stable_sort(defects.begin(), defects.end(), [](auto &a, auto &b) {
+    return a.second.size() < b.second.size();
+  });
+  for (auto &[i, q] : defects)
+    r.insert(move(q), i, -1);
+  for (size_t i = 0; i < r.eq.size(); i++)
+    for (int d = 0; d < 2; d++)
+      r.insert(covariant(r.eq[i], raw, n, d), int(i), d);
+  r.proof.close();
+  require(bool(r.proof), "constraint write");
+  vector<int> cols(n, -1), keep;
+  ifstream b("basis.txt");
+  ofstream h("analytic-basis.txt");
+  for (int i = 0; i < n; i++) {
+    string line;
+    getline(b, line);
+    if (find(r.piv.begin(), r.piv.end(), i) != r.piv.end())
+      continue;
+    cols[i] = keep.size();
+    keep.push_back(i);
+    h << line << "\n";
+  }
+  h.close();
+  require(bool(h), "basis write");
+  int k = keep.size();
+  auto project = [&](Row row) {
+    r.reduce(row);
+    Row out;
+    for (auto &[j, x] : row) {
+      require(cols.at(j) >= 0, "unreduced pivot");
+      out.emplace(cols[j], move(x));
+    }
+    return out;
+  };
+  Matrix change(n), A;
+  for (int j = 0; j < n; j++)
+    change[j] = project({{j, Q(1)}});
+  for (int d = 0; d < 2; d++)
+    for (int j : keep)
+      A.push_back(project(raw.at(j + d * n)));
+  for (int j = 0; j < m * 3; j++)
+    A.push_back(project(raw.at(2 * n + j)));
+  // All old differential equations must be identities in the new coordinates.
+  for (int j = 0; j < n; j++)
+    for (int d = 0; d < 2; d++) {
+      Row z = covariant(change[j], A, k, d);
+      add(z, project(raw.at(j + d * n)), -1);
+      require(z.empty(), "original system does not descend");
+    }
+  probes(A, k, m);
+  if (!r.piv.empty())
+    curvature(A, k, [](int, Row) { throw runtime_error("nonflat quotient"); });
+  require(k <= 600, "finite cover exceeds 600");
+  save("basis-map.tsv", change);
+  save("connection.tsv", A);
+  cerr << "exact curvature " << k * k << " zeros, dimension " << k
+       << ", removed " << r.piv.size() << endl;
+}
+void solve(string mode, size_t bound, int argc, char **argv) {
+  int n = countlines("basis.txt"), m = countlines("probes.txt"),
+      rows = 2 * n + 3 * m;
+  Matrix A = mode == "direct" ? direct(rows, bound) : firefly(rows);
+  save("unreduced.tsv", A);
+  for (int i = 3; i < argc; i += 3) {
+    require(i + 2 < argc, "incomplete control");
+    anchor(A, argv[i], stol(argv[i + 1]), stol(argv[i + 2]));
+  }
+  certify(A, n, m);
+}
+int main(int argc, char **argv) try {
+  if (argc < 6)
+    return 2;
+  fmpz_mpoly_ctx_init(ctx, 2, ORD_LEX);
+  solve(argv[1], argc > 2 ? stoull(argv[2]) : 0, argc, argv);
+  fmpz_mpoly_ctx_clear(ctx);
+  flint_cleanup();
+  return 0;
+} catch (exception &e) {
+  cerr << e.what() << endl;
+  return 1;
+}

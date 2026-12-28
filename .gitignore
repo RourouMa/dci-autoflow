@@ -7,3 +7,20 @@ __pycache__/
 *.trace
 *.npz
 plans/
+
+# Outputs may be written outside runs/ with --out.
+**/.pending-*/
+**/analytic/connection.tsv
+**/analytic/unreduced.tsv
+**/analytic/constraints.tsv
+**/analytic/basis-map.tsv
+**/analytic/analytic-basis.txt
+**/analytic/firefly.txt
+**/analytic/trace.rr
+**/analytic/*log
+**/analytic/report.json
+**/analytic/basis.txt
+**/analytic/probes.txt
+**/analytic/circuit.txt
+**/[0-9]*-[0-9]*/
+**/.lock

@@ -1,54 +1,6 @@
-#include "identities.hpp"
+#include "policy.hpp"
 #include <random>
 using namespace dci;
-int style = 0;
-using Score = array<int, 11>;
-Score score(const Graph &g) {
-  int pos = 0, neg = 0, sq = 0, peak = 0, raised = 0, links = 0, den = 0;
-  for (int i = 0; i < g.size(); i++) {
-    int a = g.a[i];
-    pos += max(a, 0);
-    neg += max(-a, 0);
-    peak = max(peak, abs(a));
-    sq += a * a;
-    raised += max(a - 1, 0);
-    links += i >= 4 * g.l && a;
-    den += a > 0;
-  }
-  int inner = 0, inverse = 0, paircount = 0;
-  for (int j = 4 * g.l; j < g.size(); j++) {
-    inner += max(0, int(g.a[j]));
-    inverse -= min(0, int(g.a[j]));
-    paircount += g.a[j] > 0;
-  }
-  int connected = g.components().size() <= 1;
-  if (style == 1)
-    return {g.l,  connected, !g.finite(), neg + raised, den,
-            peak, sq,        inner,       links};
-  if (style == 2)
-    return {g.l, !g.finite(), connected, den,  raised,
-            neg, inner,       inverse,   peak, sq};
-  if (style == 3)
-    return {g.l, connected, !g.finite(), inner + inverse, inner, den, raised,
-            neg, peak,      sq};
-  if (style == 4)
-    return {g.l, !g.finite(), connected, pos, den, neg, peak, sq, inner};
-  if (style == 5)
-    return {g.l, !g.finite(), connected, den, sq, raised, neg, peak, inner};
-  if (style == 6)
-    return {g.l, !g.finite(), connected, neg + raised, sq, den, peak, inner};
-  return {g.l,
-          !g.finite(),
-          int(g.components().size() <= 1),
-          den,
-          neg,
-          raised,
-          peak,
-          sq,
-          links,
-          pos,
-          0};
-}
 struct System {
   Pool pool;
   vector<Row> equations, piv;
@@ -56,12 +8,132 @@ struct System {
   vector<Graph> inputs;
   Set covered, local;
   int epoch = 0;
+  size_t last_work = 0;
 
   Set prefer;
+  // During the numerical pass store the lower part of the elimination. One
+  // reverse sweep transports a mixture of entire differential rows back to
+  // the original generated IBPs, including cancellations between pivot paths.
+  struct Seed {
+    size_t offset, limit;
+    Graph top;
+    bool local;
+  };
+  vector<Seed> seeds;
+  bool tracing = false, collect = false;
+  vector<Row> parents;
+  vector<int> owner;
+  vector<F> scale;
+  void begin_lookup() {
+    if (!collect)
+      return;
+    parents.clear();
+    parents.resize(equations.size());
+    owner.assign(pool.graphs.size(), -1);
+    scale.assign(owner.size(), 0);
+  }
+  vector<int> locate(const vector<Row> &queries) {
+    vector<F> z(order.size());
+    mt19937_64 gen(178401);
+    for (auto &r : queries) {
+      F weight = Base(gen() % p);
+      for (auto [j, a] : r)
+        z[id.at(j)] = z[id.at(j)] + a * weight;
+    }
+    for (int j = 0; j < int(order.size()); j++)
+      if (z[j] && owner[j] >= 0) {
+        for (auto [k, a] : piv[j])
+          if (k != j)
+            z[k] = z[k] - z[j] * a;
+      }
+    vector<int> used;
+    for (int j = int(order.size()) - 1; j >= 0; --j)
+      if (z[j] && owner[j] >= 0) {
+        int i = owner[j];
+        used.push_back(i);
+        F x = z[j] * scale[j];
+        for (auto [k, a] : parents[i])
+          z[k] = z[k] - x * a;
+      }
+    sort(used.begin(), used.end());
+    return used;
+  }
+  void trace_queries(const Set &basis, vector<Row> &queries) {
+    vector<Row> old;
+    for (auto r : queries) {
+      auto q = project(r);
+      sort(q.begin(), q.end());
+      old.push_back(move(q));
+    }
+    auto used = locate(queries);
+    collect = false;
+    cerr << "located " << used.size() << " of " << equations.size()
+         << " native IBPs" << endl;
+    vector<Row> selected;
+    ofstream ids("selection.txt");
+    tape.enabled = true;
+    size_t pos = 0;
+    for (auto seed : seeds) {
+      if (pos == used.size())
+        break;
+      size_t first = seed.offset;
+      if (size_t(used[pos]) < first)
+        throw runtime_error("seed index order");
+      if (size_t(used[pos]) >= seed.limit)
+        continue;
+      vector<Row> fresh;
+      Emitter e{pool, fresh};
+      if (seed.local)
+        e.local(seed.top);
+      else
+        e.topology(seed.top);
+      while (pos < used.size() && size_t(used[pos]) < first + fresh.size()) {
+        int k = used[pos++];
+        if (fresh.at(k - first) != equations.at(k))
+          throw runtime_error("symbolic IBP mismatch");
+        ids << k << " " << seed.local << " " << k - first << " " << seed.top
+            << "\n";
+        selected.push_back(move(fresh[k - first]));
+      }
+    }
+    if (pos != used.size())
+      throw runtime_error("missing seed for selected equation");
+    sum.clear();
+    bits.clear();
+    ids.close();
+    if (!ids)
+      throw runtime_error("selection write");
+    equations.swap(selected);
+    selected.clear();
+    parents.clear();
+    owner.clear();
+    scale.clear();
+    prefer = basis;
+    tape.enabled = true;
+    sparse();
+    vector<Tape::Key> outputs;
+    map<Graph, int> col;
+    for (auto g : basis)
+      col[g] = col.size();
+    for (int i = 0; i < int(queries.size()); i++) {
+      auto r = project(queries[i]);
+      sort(r.begin(), r.end());
+      if (old[i] != r)
+        throw runtime_error("selected IBPs changed the full query");
+      for (auto [j, v] : r)
+        outputs.push_back({i, col.at(pool.graphs[j]), v.code});
+      if (i % 40 == 0)
+        cerr << "trace row " << i << " nodes " << tape.nodes.size() << endl;
+    }
+    tape.write(outputs);
+    tape.enabled = false;
+  }
+
   // Sparse elimination with a degree bucket for each live column. Eliminate
-  // four-loop and auxiliary columns first, then sources, then preferred labels.
+  // higher loops first, then lower sectors, then the input labels.
   // The final stage can still remove a redundant preferred direction.
   void sparse() {
+    begin_lookup();
     const int n = pool.graphs.size();
     auto a = equations;
     vector<vector<int>> use(n);
@@ -94,12 +166,19 @@ struct System {
       for (auto [j, v] : a[i])
         use[j].push_back(i);
     vector<int> level(n);
-    for (int i = 0; i < n; i++)
-      level[i] =
-          prefer.contains(pool.graphs[i])
-              ? 2
-              : ((pool.graphs[i].l == 4 || pool.graphs[i].a[0] == -127) ? 0
-                                                                        : 1);
+    vector<vector<int>> groups(180);
+    for (int i = n - 1; i >= 0; i--) {
+      const auto &g = pool.graphs[i];
+      int cost = min(16, complexity(g));
+      // Give native basis graphs the last pivots. Within an index shell
+      // choose the rarest column, then the shortest equation.
+      level[i] = prefer.contains(g)
+                     ? 179
+                     : ((4 - g.l) * 2 + int(g.finite())) * 17 + 16 - cost;
+      if (tape.enabled)
+        level[i] = prefer.contains(g) ? 2 : (g.l == inputs.front().l ? 0 : 1);
+      groups[level[i]].push_back(i);
+    }
     order.clear();
     id.assign(n, -1);
     piv.clear();
@@ -109,8 +188,8 @@ struct System {
       auto it = lower_bound(r.begin(), r.end(), make_pair(j, F(0)));
       return it == r.end() || it->first != j ? F(0) : it->second;
     };
-    for (int stage : {0, 1, 2}) {
-      for (int j = n - 1; j >= 0; j--)
+    for (int stage = 0; stage < int(groups.size()); stage++) {
+      for (int j : groups[stage])
         if (level[j] == stage) {
           int nn = 0;
           if (!stage)
@@ -143,6 +222,10 @@ struct System {
         piv[t] = move(a[k]);
         auto &r = piv[t];
         F z = inv(lookup(r, j));
+        if (collect) {
+          owner[t] = k;
+          scale[t] = z;
+        }
         for (auto &[c, v] : r) {
           v = v * z % p;
           if (level[c] == stage)
@@ -153,8 +236,9 @@ struct System {
           if (!x)
             continue;
           Row h = move(a[i]);
-          a[i] = h;
-          add(a[i], r, p - x);
+          if (collect)
+            parents[i].emplace_back(t, x);
+          a[i] = sum_rows(h, r, -x);
           auto &after = a[i];
           size_t m = 0, u = 0;
           while (m < h.size() || u < after.size()) {
@@ -174,11 +258,13 @@ struct System {
         }
         vector<int>().swap(b);
         if ((t + 1) % 50000 == 0)
-          cerr << "pivot " << t + 1 << " work " << work << endl;
-        if (work > 9600000000ULL)
+          cerr << "pivot " << t + 1 << " level " << stage << " work " << work
+               << endl;
+        if (work > 15000000000ULL)
           throw runtime_error("dense core");
       }
     }
+    last_work = work;
     cerr << "rank " << order.size() << " of " << n << " work " << work << endl;
     for (int j = 0; j < n; j++)
       if (id[j] == -1) {
@@ -188,56 +274,6 @@ struct System {
     for (auto &r : piv)
       for (auto &[j, x] : r)
         j = id[j];
-  }
-  void rank() {
-    int n = pool.graphs.size();
-    id.resize(n);
-    order.resize(n);
-    iota(order.begin(), order.end(), 0);
-    vector<Score> scores;
-    for (const auto &g : pool.graphs)
-      scores.push_back(score(g));
-    for (int j = 0; j < n; j++)
-      if (prefer.contains(pool.graphs[j]))
-        scores[j] = {-1};
-    sort(order.begin(), order.end(), [&](int a, int b) {
-      return tie(scores[a], pool.graphs[a]) > tie(scores[b], pool.graphs[b]);
-    });
-    for (int i = 0; i < n; i++)
-      id[order[i]] = i;
-    vector<Row> mat = equations;
-    piv.clear();
-    piv.resize(n);
-    vector<vector<int>> bucket(n);
-    for (int i = 0; i < int(mat.size()); i++) {
-      auto &r = mat[i];
-      for (auto &[j, v] : r)
-        j = id[j];
-      sort(r.begin(), r.end());
-      bucket[r[0].first].push_back(i);
-    }
-    size_t rank = 0, work = 0;
-    for (int j = 0; j < n; j++)
-      if (!bucket[j].empty()) {
-        auto &b = bucket[j];
-        int k = *min_element(b.begin(), b.end(), [&](int x, int y) {
-          return mat[x].size() < mat[y].size();
-        });
-        piv[j] = move(mat[k]);
-        unit(piv[j]);
-        ++rank;
-        for (int i : b)
-          if (i != k) {
-            Row &r = mat[i];
-            add(r, piv[j], p - r[0].second);
-            work += r.size();
-            if (!r.empty())
-              bucket[r[0].first].push_back(i);
-          }
-        if (work > 820000000ULL)
-          throw runtime_error("fill limit");
-      }
-    cerr << "rank " << rank << " of " << n << " work " << work << endl;
   }
   vector<F> sum;
   vector<uint64_t> bits;
@@ -275,11 +311,17 @@ struct System {
   void generate(Set &next, Set &extra) {
     Emitter e{pool, equations};
     for (auto &g : next)
-      if (covered.insert(g).second)
+      if (covered.insert(g).second) {
+        size_t a = equations.size();
         e.topology(g);
+        seeds.push_back({a, equations.size(), g, false});
+      }
     for (auto &g : extra)
-      if (local.insert(g).second)
+      if (local.insert(g).second) {
+        size_t a = equations.size();
         e.local(g);
+        seeds.push_back({a, equations.size(), g, true});
+      }
     cerr << "round " << ++epoch << " tops " << covered.size() << " vectors "
          << e.primitives << " blocked " << e.blocked << " combined " << e.combos
          << " contacts " << e.contacts << " rows " << equations.size() << endl;
@@ -328,86 +370,6 @@ struct System {
     cerr << "checked " << equations.size() << " equations on 2 assignments"
          << endl;
   }
-  // A factorized integral is a product of lower integrals. Expand the factors
-  // through the existing pivots before selecting an extra direction. Formal
-  // monomials need no numerical values for the integrals themselves.
-  bool products(const Set &basis) {
-    using Monomial = vector<int>;
-    using Poly = map<Monomial, F>;
-    auto one = pool.reduce(Graph{});
-    if (one.first >= int(id.size()))
-      return false;
-    auto unit_image = project({one});
-    if (unit_image.size() != 1)
-      return false;
-    auto [scalar, mult] = unit_image.front();
-    F constant = inv(mult);
-    // Recurse only to lower loop orders. Missing factors remain independent.
-    auto expand = [&](auto &&self, int j) -> Poly {
-      if (j == scalar)
-        return {{Monomial{}, constant}};
-      Graph g = pool.graphs[j];
-      auto parts = g.components();
-      if (parts.size() < 2)
-        return {{Monomial{j}, F(1)}};
-      Poly result{{Monomial{}, F(1)}};
-      for (int m : parts) {
-        auto item = pool.reduce(g.sub(m));
-        if (item.first >= int(id.size()))
-          return {{Monomial{j}, F(1)}};
-        Poly q;
-        for (auto [k, c] : project({item})) {
-          if (pool.graphs[k].l >= g.l)
-            return {{Monomial{j}, F(1)}};
-          for (auto &[v, b] : self(self, k)) {
-            for (auto &[u, a] : result) {
-              Monomial w = u;
-              w.insert(w.end(), v.begin(), v.end());
-              sort(w.begin(), w.end());
-              q[w] = q[w] + a * b * c;
-            }
-          }
-        }
-        result = move(q);
-      }
-      return result;
-    };
-    map<Monomial, pair<Poly, Row>> pivot;
-    bool added = false;
-    for (bool first : {true, false})
-      for (auto g : basis)
-        if (prefer.contains(g) == first) {
-          int j = pool.reduce(g).first;
-          Poly poly = expand(expand, j);
-          Row witness{{j, F(1)}};
-          while (!poly.empty()) {
-            auto [m, c] = *poly.begin();
-            if (!c) {
-              poly.erase(poly.begin());
-              continue;
-            }
-            auto it = pivot.find(m);
-            if (it == pivot.end()) {
-              F d = inv(c);
-              for (auto &[key, v] : poly)
-                v = v * d;
-              for (auto &[i, v] : witness)
-                v = v * d;
-              pivot.emplace(m, make_pair(poly, witness));
-              break;
-            }
-            for (auto &[key, v] : it->second.first)
-              poly[key] = poly[key] - c * v;
-            add(witness, it->second.second, -c);
-          }
-          if (poly.empty() && !witness.empty()) {
-            cerr << "product identity " << witness.size() << " terms" << endl;
-            equations.push_back(move(witness));
-            added = true;
-          }
-        }
-    return added;
-  }
   void export_matrix(const Set &basis) {
     audit();
     map<Graph, int> col;
@@ -415,7 +377,12 @@ struct System {
       col[g] = col.size();
     ofstream h("connection.txt");
     int i = 0;
+    tape.enabled = tracing;
+    vector<Row> queries;
     auto emit = [&](Row r) {
+      if (tracing)
+        queries.push_back(r);
+      tape.enabled = false;
       Row reduced = project(r);
       if (sample(r) != sample(reduced))
         throw runtime_error("query mismatch");
@@ -426,6 +393,7 @@ struct System {
         h << "\n";
       }
       ++i;
+      tape.enabled = tracing;
     };
     for (int a = 0; a < 2; a++)
       for (auto g : basis)
@@ -447,8 +415,12 @@ struct System {
     h.close();
     if (!h)
       throw runtime_error("write");
+    tape.enabled = false;
+    if (tracing)
+      trace_queries(basis, queries);
   }
   bool run(int steps) {
+    tape.enabled = false;
     Set next, extra, c;
     for (auto &g : inputs) {
       if (g.l < 1 || !g.finite())
@@ -459,31 +431,42 @@ struct System {
       pool.reduce(g);
       corners(g, c);
     }
+    for (auto g : inputs)
+      prefer.insert(pool.graphs[pool.reduce(g).first]);
     for (auto &g : c)
       nearby(g, next);
     cerr << "start " << c.size() << " " << next.size() << endl;
     Set request(inputs.begin(), inputs.end());
     request.insert(prefer.begin(), prefer.end());
+    ofstream log("rounds.tsv"), decisions("decisions.tsv");
+    log << "round\tseeds\tlocal\trows\tcolumns\twork\tqueried\tcandidates\tunsa"
+           "fe\tresidual_rank\tmax_cost\tproposed\taccepted\tseconds\n";
+    decisions << "round\taction\tgrowth_rank\toutward\tcost\tgraph\n";
     for (int round = 0; round < steps; round++) {
+      auto started = chrono::steady_clock::now();
       generate(next, extra);
       for (auto g : request)
         for (int k = 0; k < 2; k++)
           derivative(pool, g, k);
-      rank();
+      collect = tracing;
+      sparse();
       Set basis, seen;
+      Residual residual;
       auto enqueue = [&](Row r) {
-        for (auto [j, w] : project(r))
-          basis.insert(pool.graphs[j]);
+        Row missing;
+        for (auto [j, w] : project(r)) {
+          auto g = pool.graphs[j];
+          basis.insert(g);
+          if (!request.contains(g))
+            missing.emplace_back(j, w);
+        }
+        residual.include(move(missing));
       };
-      for (auto g : inputs) {
-        auto h = pool.reduce(g);
-        enqueue({h});
-      }
-      // Complete the declared source sector, including independent homogeneous
-      // directions that need not occur on a path from a target at this point.
+      for (auto g : inputs)
+        enqueue({pool.reduce(g)});
       for (auto g : prefer)
         enqueue({pool.reduce(g)});
-      for (int k = 0; k <= 600; k++) {
+      while (true) {
         size_t before = seen.size();
         for (auto g : Set(basis))
           if (request.contains(g) && seen.insert(g).second)
@@ -492,66 +475,109 @@ struct System {
         if (before == seen.size())
           break;
       }
-      int bad = 0;
-      int levels[5] = {};
-      for (auto &g : basis) {
-        if (!g.finite() || g.a[0] == -127)
-          bad++;
-        levels[g.l]++;
-        request.insert(g);
-        if (!g.l)
-          continue;
-        if (!local.contains(g)) {
-          extra.insert(g);
-          nearby(g, next);
-          for (int i = 0; i < g.l; i++)
-            for (int j = 0; j < g.l; j++)
-              if (i != j && g.at(i, 4 + j) < 0) {
-                Graph h = g;
-                h.add(i, j + 4, 1);
-                next.insert(h.orbit());
-              }
+
+      // Tentatively differentiate the new finite representatives on this
+      // very pool. Keep unseen columns as independent residuals for scoring.
+      vector<Proposal> choices;
+      int bad = 0, max_cost = 0;
+      bool complete = true;
+      for (auto g : basis) {
+        max_cost = max(max_cost, complexity(g));
+        if (!g.finite()) {
+          ++bad;
+          complete = false;
         }
-        for (int k = 0; k < 2; k++)
-          for (auto [j, v] : derivative(pool, g, k)) {
-            if (j >= int(id.size()))
-              nearby(pool.graphs[j], next);
+        if (seen.contains(g))
+          continue;
+        Proposal t{g, 0, 0, !g.finite()};
+        if (!t.unsafe) {
+          Residual growth;
+          for (int axis : {0, 1}) {
+            Row known, tail;
+            for (auto [j, w] : derivative(pool, g, axis)) {
+              if (j < int(id.size()))
+                known.emplace_back(j, w);
+              else
+                tail.emplace_back(j, w);
+            }
+            for (auto [j, w] : project(known))
+              if (!basis.contains(pool.graphs[j]))
+                tail.emplace_back(j, w);
+            if (!tail.empty())
+              complete = false;
+            for (auto [j, w] : tail)
+              t.outward =
+                  max(t.outward, complexity(pool.graphs[j]) - complexity(g));
+            growth.include(move(tail));
           }
+          t.growth = growth.pivots.size();
+        }
+        choices.push_back(t);
       }
+      bool accept = complete && !basis.empty() && basis.size() <= cover_limit;
+      sort(choices.begin(), choices.end(),
+           [](auto &a, auto &b) { return a.score() < b.score(); });
+      size_t budget = cover_limit;
+      for (auto &t : choices) {
+        auto g = t.graph;
+        const char *action = "verify";
+        if (!accept) {
+          if (!t.unsafe && !budget)
+            action = "defer";
+          else {
+            if (!t.unsafe) {
+              request.insert(g);
+              --budget;
+            }
+            if (!local.contains(g))
+              supplement(g, next, extra);
+            action = t.unsafe ? "eliminate" : "seed";
+          }
+        }
+        decisions << epoch << '\t' << action << '\t' << t.growth << '\t'
+                  << t.outward << '\t' << complexity(g) << '\t' << g << '\n';
+      }
+      if (!accept)
+        for (auto g : seen)
+          if (!local.contains(g))
+            supplement(g, next, extra);
       for (auto &g : covered)
         next.erase(g);
-      cerr << "reach " << basis.size() << " levels ";
-      for (int i : levels)
-        cerr << i << " ";
-      cerr << " unsafe " << bad << " pending " << next.size() << " "
-           << extra.size() << endl;
-      {
-        ofstream o("miss");
-        for (auto g : basis)
-          if (!prefer.contains(g))
-            o << g << "\n";
-      }
-      if (basis.size() > 600 || next.size() > 50000)
-        return false;
-      if (!basis.empty() && seen.size() == basis.size() && next.empty() &&
-          extra.empty() && !bad) {
+      cerr << "reach " << basis.size() << " unsafe " << bad << " pending "
+           << next.size() << " " << extra.size() << " residual rank "
+           << residual.pivots.size() << endl;
+      log << epoch << '\t' << covered.size() << '\t' << local.size() << '\t'
+          << equations.size() << '\t' << id.size() << '\t' << last_work << '\t'
+          << seen.size() << '\t' << basis.size() << '\t' << bad << '\t'
+          << residual.pivots.size() << '\t' << max_cost << '\t' << next.size()
+          << '\t' << (accept ? basis.size() : 0) << '\t'
+          << chrono::duration<double>(chrono::steady_clock::now() - started)
+                 .count()
+          << endl;
+      decisions.flush();
+      if (!log || !decisions)
+        throw runtime_error("decision log write");
+      if (accept) {
         export_matrix(basis);
         ofstream file("basis.txt");
-        for (auto &g : basis)
+        for (auto g : basis)
           file << g << '\n';
         file.close();
         return bool(file);
       }
+      if (next.size() > 40000 || basis.size() > 1700)
+        throw runtime_error("frontier resource limit");
+      if (next.empty() && extra.empty())
+        throw runtime_error("stalled frontier");
     }
     return false;
   }
 };
 int main(int argc, char **argv) try {
-  if (argc > 2)
-    style = stoi(argv[2]);
   System s;
-  coord[0] = variable(argc > 3 ? stoi(argv[3]) : 11, 0);
-  coord[1] = variable(argc > 4 ? stoi(argv[4]) : 17, 1);
+  s.tracing = argc > 4 && string(argv[4]) == "trace";
+  coord[0] = variable(argc > 2 ? stoi(argv[2]) : 11, 0);
+  coord[1] = variable(argc > 3 ? stoi(argv[3]) : 17, 1);
   Graph g;
   while (cin >> g)
     s.inputs.push_back(g);

@@ -34,7 +34,13 @@ struct Graph {
     return 4 * l + i * (2 * l - i - 1) / 2 + j - i - 1;
   }
   int at(int i, int j) const { return a[edge(i, j)]; }
-  void add(int i, int j, int d) { a[edge(i, j)] += d; }
+  void add(int i, int j, int d) {
+    int k = edge(i, j);
+    int v = int(a[k]) + d;
+    if (v < -127 || v > 127)
+      throw runtime_error("index overflow");
+    a[k] = v;
+  }
   int weight(int i) const {
     int n = 0;
     for (int j = 0; j < l + 4; j++)
@@ -210,7 +216,10 @@ struct Pool {
           ++j;
       if (b.l == 1 && j < 4 && count(b.a.begin(), b.a.begin() + 4, 0) == 3) {
         F x = coord[j % 2];
+        bool keep = tape.enabled;
+        tape.enabled = true;
         f = f * inv(6 * x % p * x % p) % p;
+        tape.enabled = keep;
       } else
         parts.push_back(b.orbit());
     }
@@ -238,9 +247,7 @@ void clean(Row &r) {
     }
   r.resize(k);
 }
-void add(Row &r, const Row &q, F t) {
-  if (!t)
-    return;
+Row sum_rows(const Row &r, const Row &q, F t) {
   Row h;
   h.reserve(r.size() + q.size());
   size_t i = 0;
@@ -255,7 +262,11 @@ void add(Row &r, const Row &q, F t) {
       h.push_back({j, u});
   }
   h.insert(h.end(), r.begin() + i, r.end());
-  r.swap(h);
+  return h;
+}
+void add(Row &r, const Row &q, F t) {
+  if (t)
+    r = sum_rows(r, q, t);
 }
 void unit(Row &r) {
   auto d = inv(r[0].second);

@@ -49,8 +49,9 @@ def multiply_add(out, row, matrix, sign):
                 out[j] += sign * a * b
 
 
-def flatness(x, y):
+def flatness(x, y, strict=True):
     """For column I, test (d_x Y - d_y X + Y X - X Y) I = 0 entrywise."""
+    count = 0
     for i in range(len(x)):
         z = defaultdict(int)
         for j, (_, dx, _) in y[i].items():
@@ -59,10 +60,13 @@ def flatness(x, y):
             z[j] -= dy
         multiply_add(z, y[i], x, 1)
         multiply_add(z, x[i], y, -1)
-        check_row(z, f'curvature row {i}')
+        if strict:
+            check_row(z, f'curvature row {i}')
+        count += sum(a % P != 0 for a in z.values())
+    return count
 
 
-def verify(directory, case):
+def verify(directory, case, strict=True):
     basis = graphs(directory/'basis.txt')
     probes = graphs(directory/'probes.txt')
     targets = [(case['loops'], *t) for t in case['targets']]
@@ -78,7 +82,7 @@ def verify(directory, case):
             require(all(0 <= a < P for a in (v, dx, dy)), 'bad residue')
             rows[i][j] = (v, dx, dy)
     x, y = rows[:n], rows[n:2*n]
-    flatness(x, y)
+    count = flatness(x, y, strict)
     # Independently compare each graph derivative with the product rule for its
     # reduction. This includes every eliminated preferred representative.
     slots = []
@@ -96,7 +100,21 @@ def verify(directory, case):
             for j, t in rows[base+1+axis].items():
                 z[j] -= t[0]
             check_row(z, f'probe {i}, derivative {axis}')
-    require(len(set(map(tuple, slots))) == len(targets), 'input directions collapsed')
+    echelon = {}
+    for i in range(len(targets)):
+        row = {j: v for j, (v, _, _) in rows[2*n + 3*i].items() if v}
+        while row:
+            j = min(row)
+            if j not in echelon:
+                scale = pow(row[j], -1, P)
+                echelon[j] = {k: v*scale % P for k, v in row.items()}
+                break
+            factor = row[j]
+            for k, value in echelon[j].items():
+                row[k] = (row.get(k, 0) - factor*value) % P
+                if not row[k]:
+                    del row[k]
+        require(row, 'input directions collapsed')
     reachable = {j for indices in slots for j in indices}
     todo = list(reachable)
     while todo:
@@ -108,6 +126,6 @@ def verify(directory, case):
                     todo.append(j)
     return dict(dimension=n, reachable_at_point=len(reachable),
                 outside_target_paths=sorted(set(range(n)) - reachable), levels=[sum(g[0] == k for g in basis) for k in range(5)],
-                curvature_entries=n*n, curvature_nonzero=0, target_columns=slots,
+                curvature_entries=n*n, curvature_nonzero=count, target_columns=slots,
                 extra_probes=len(probes)-len(targets), checked_derivatives=2*len(probes),
                 x_entries=sum(map(len, x)), y_entries=sum(map(len, y)))
