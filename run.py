@@ -66,11 +66,11 @@ def digest_file(path):
     return h.hexdigest()
 
 
-def execute(cmd, cwd, log, stdin=None, timeout=None):
+def execute(cmd, cwd, log, stdin=None, timeout=None, env=None):
     t = time.monotonic()
     with (cwd/log).open('w') as out:
         proc = subprocess.run(cmd, input=stdin, cwd=cwd, text=True, timeout=timeout,
-                              stdout=out, stderr=subprocess.STDOUT)
+                              stdout=out, stderr=subprocess.STDOUT, env=env)
     if proc.returncode:
         tail = (cwd/log).read_text(errors='replace').splitlines()[-6:]
         raise RuntimeError(f'{cwd/log} exit {proc.returncode}\n' + '\n'.join(tail))
@@ -84,7 +84,7 @@ def build(work, rr, numeric):
     subprocess.run([*flags, ROOT/'src/search.cpp', '-o', work/'engine'], check=True)
     if numeric:
         return
-    subprocess.run([*flags, ROOT/'analytic/algebra.cpp', '-lflint', '-lgmp', '-lmpfr',
+    subprocess.run([*flags, ROOT/'analytic/algebra.cpp', '-pthread', '-lflint', '-lgmp', '-lmpfr',
                     '-o', work/'algebra'], check=True)
     if rr:
         libs = [rr/'build/lib'/f'lib{n}.a' for n in ('flint', 'mpfr', 'gmp', 'z')]
@@ -147,7 +147,7 @@ def export(work, stage, data, controls, backend, rr, threads):
         shutil.copyfile(source/name, stage/name)
     with (stage/'circuit.txt').open() as f:
         nodes, outputs = map(int, f.readline().split())
-    stats = dict(nodes=nodes, outputs=outputs)
+    stats = dict(nodes=nodes, outputs=outputs, exact_workers=threads)
     if rr:
         stats['ratRacer_seconds'] = execute(
             [work/'trace', 'circuit.txt', 'trace.rr'], stage, 'ratRacer.log')
@@ -171,7 +171,8 @@ def export(work, stage, data, controls, backend, rr, threads):
                      f'--threads={threads}', '--to=firefly.txt'], stage, 'firefly-output.log')
             limit = 2000 if mode == 'direct' and i+1 < len(attempts) else 0
             stats['exact_seconds'] = execute(
-                [work/'algebra', mode, str(limit), *args], stage, f'{mode}.log')
+                [work/'algebra', mode, str(limit), *args], stage, f'{mode}.log',
+                env=dict(os.environ, DCI_EXACT_WORKERS=str(threads)))
             break
         except RuntimeError as exc:
             if i+1 == len(attempts):

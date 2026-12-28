@@ -267,14 +267,46 @@ void probes(const Matrix &A, int n, int m) {
     }
   }
 }
+// A worker owns its row. Keep the order of exact relation discovery
+// deterministic by feeding completed rows to the serial eliminator in order.
+int workers = 1;
+template <class Task> void each_row(int n, Task task) {
+  if (workers == 1) {
+    for (int i = 0; i < n; ++i)
+      task(i);
+    return;
+  }
+  atomic<int> next = 0;
+  vector<exception_ptr> errors(n);
+  auto consume = [&] {
+    for (int i = next++; i < n; i = next++) {
+      try {
+        task(i);
+      } catch (...) {
+        errors[i] = current_exception();
+      }
+    }
+  };
+  vector<jthread> threads;
+  for (int t = 1; t < min(workers, n); t++)
+    threads.emplace_back(consume);
+  consume();
+  threads.clear();
+  for (auto &e : errors)
+    if (e)
+      rethrow_exception(e);
+}
 template <class Accept> void curvature(const Matrix &A, int n, Accept accept) {
-  for (int i = 0; i < n; i++) {
+  Matrix rows(n);
+  each_row(n, [&](int i) {
     Row r = covariant(A.at(i + n), A, n, 0);
     Row q = covariant(A.at(i), A, n, 1);
     add(r, q, -1);
-    if (!r.empty())
-      accept(i, move(r));
-  }
+    rows[i] = move(r);
+  });
+  for (int i = 0; i < n; i++)
+    if (!rows[i].empty())
+      accept(i, move(rows[i]));
 }
 struct Relations {
   // Rows are consequences of mixed-partial commutation. Keep exact
@@ -376,12 +408,13 @@ void certify(const Matrix &raw, int n, int m) {
   for (int j = 0; j < m * 3; j++)
     A.push_back(project(raw.at(2 * n + j)));
   // All old differential equations must be identities in the new coordinates.
-  for (int j = 0; j < n; j++)
+  each_row(n, [&](int j) {
     for (int d = 0; d < 2; d++) {
       Row z = covariant(change[j], A, k, d);
       add(z, project(raw.at(j + d * n)), -1);
       require(z.empty(), "original system does not descend");
     }
+  });
   probes(A, k, m);
   if (!r.piv.empty())
     curvature(A, k, [](int, Row) { throw runtime_error("nonflat quotient"); });
@@ -405,6 +438,9 @@ void solve(string mode, size_t bound, int argc, char **argv) {
 int main(int argc, char **argv) try {
   if (argc < 6)
     return 2;
+  if (const char *count = getenv("DCI_EXACT_WORKERS"))
+    workers = stoi(count);
+  require(workers >= 1 && workers <= 24, "invalid worker count");
   fmpz_mpoly_ctx_init(ctx, 2, ORD_LEX);
   solve(argv[1], argc > 2 ? stoull(argv[2]) : 0, argc, argv);
   fmpz_mpoly_ctx_clear(ctx);
