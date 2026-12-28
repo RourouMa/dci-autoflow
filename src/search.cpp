@@ -260,7 +260,7 @@ struct System {
         if ((t + 1) % 50000 == 0)
           cerr << "pivot " << t + 1 << " level " << stage << " work " << work
                << endl;
-        if (work > 15000000000ULL)
+        if (work > 60000000000ULL)
           throw runtime_error("dense core");
       }
     }
