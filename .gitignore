@@ -1,0 +1,9 @@
+/runs/
+__pycache__/
+*.pyc
+/build/
+
+*.ibp*
+*.trace
+*.npz
+plans/
