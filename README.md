@@ -37,6 +37,12 @@ python3 run.py --all --jobs 24 --out runs/full --verify-only
 
 设置 `DCI_COLD_TEST=1` 后执行 `python3 -m unittest discover -s tests`，可附加一次从空目录开始的端到端测试。测试把同一张图分别作为内置案例和匿名输入运行，比较补点决策、选中的 IBP、基底和解析矩阵，并验证篡改输出会触发失败。若已设置 `RATRACER_ROOT`，还会在两次运行间交叉比较直接运算和 FireFly。
 
+设置 `DCI_ORBIT_TEST=1` 可附加图重标号测试。程序在第三个数值点 (31,37) 上对两个三圈输入各执行 24 次搜索，遍历 6 种内点置换和 4 种保持运动学的外点交换，逐族比较决策、基底和数值矩阵。两项附加测试可以一起执行。
+
+```bash
+DCI_COLD_TEST=1 DCI_ORBIT_TEST=1 python3 -m unittest discover -s tests
+```
+
 ## 给求解器新图
 
 ```bash
@@ -81,6 +87,7 @@ python3 run.py --input /tmp/input.json --jobs 4 --out runs/custom
 | 3ladder | 4 | 48,041 | 1,555 | 35 | 35 | 1,225 |
 | 3tennis | 4 | 63,856 | 4,682 | 51 | 51 | 2,601 |
 | 4a | 5 | 263,205 | 12,572 | 99 | 99 | 9,801 |
+| 4b | 10 | 677,581 | 62,830 | 219 | 211 | 44,521 |
 | 4d | 11 | 383,940 | 30,676 | 134 | 132 | 17,424 |
 
-`rounds.tsv` 中的 `residual_rank` 以本轮开始时已经查询过的图为参照。在新列通过两个方向的试微分后，这一列仍可非零。最终接纳数由 `accepted` 给出。四圈 b、c、e、f 的统一版本仍在验收，请以实际运行的最终状态和报告为准。
+`rounds.tsv` 中的 `residual_rank` 以本轮开始时已经查询过的图为参照。在新列通过两个方向的试微分后，这一列仍可非零。最终接纳数由 `accepted` 给出。四圈 c、e、f 的统一版本仍在验收，请以实际运行的最终状态和报告为准。
