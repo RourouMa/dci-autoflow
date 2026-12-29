@@ -6,6 +6,8 @@
 
 稳定基准分别为 [全量重排版](https://github.com/RourouMa/dci-autoflow/tree/stable-eight-v1) 和 [增量版](https://github.com/RourouMa/dci-autoflow/tree/stable-eight-v2)。本分支增加逐块选后端、低圈公共映射合成和独立的[性能回归工具](benchmarks/README.md)。三个版本的输入图一致。
 
+[八例性能回归](benchmarks/RESULTS.md)中，新版全量重排的整批用时最短，为 36 分 31 秒。默认增量搜索用时 49 分 40 秒，复现了稳定增量版的基底。整批计时使用两组各 12 个逻辑 CPU。两种模式都通过八例精确验收。
+
 ## 运行
 
 Linux，Python 3.10+ 标准库，支持 C++20 的 g++。解析计算需要系统可链接的 FLINT 3、GMP 和 MPFR 开发库，测试环境为 GCC 11.4、FLINT 3.1.2。以下命令从仓库根目录运行。
@@ -25,6 +27,13 @@ make -C ../ratracer -j4
 export RATRACER_ROOT="$(realpath ../ratracer)"
 python3 run.py --all --jobs 24 --out runs/full
 python3 run.py --all --jobs 24 --out runs/full --verify-only
+```
+
+上面的命令使用默认增量搜索。若希望保留全量重排版的选基路径，同时使用优化后的解析流程，可在新的输出目录中执行下面两条命令。单条 `--all` 命令会在八例之间分配资源。复测上述两组并行计时请用[回归脚本](benchmarks/README.md)。
+
+```bash
+python3 run.py --all --whole-pool --jobs 24 --out runs/reordered
+python3 run.py --all --whole-pool --jobs 24 --out runs/reordered --verify-only
 ```
 
 `--jobs` 是并发预算，最多 24。各族和各验证点独立运行，单个稀疏消元任务为单线程。FireFly 重构、精确曲率和换基检查共享同一并发预算。后两项按行并行，按固定行序汇总关系。大案例需要较多内存。内存紧张时可减小并发。单独验收双输入案例可使用 `--case 4d --case 4f`。

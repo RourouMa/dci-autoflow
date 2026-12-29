@@ -29,3 +29,16 @@ plans/
 *.lower-map
 **/lower.cache
 **/lower.paths
+
+# Keep generated coefficient blocks and performance runs local.
+**/analytic/blocks.tsv
+**/analytic/direct.txt
+**/analytic/sources.txt
+**/analytic/transfer-map.tsv
+**/analytic/weights.tsv
+**/analytic/spill.txt
+**/analytic/spill.rr
+**/accepted.json
+**/usage.txt
+**/run.log
+**/plan.json
