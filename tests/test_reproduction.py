@@ -37,7 +37,7 @@ class Reproduction(unittest.TestCase):
             self.assertEqual(original['lower']['block_hit'], 0)
             # The solver sees the same graph without a family label. Exercise
             # a second analytic backend whenever it is installed.
-            mode = 'firefly' if os.environ.get('RATRACER_ROOT') else 'direct'
+            mode = 'auto' if os.environ.get('RATRACER_ROOT') else 'direct'
             args = ['--input', input_path, '--backend', mode, '--out', unknown,
                     '--lower-cache', cache]
             launch(*args)
@@ -58,6 +58,14 @@ class Reproduction(unittest.TestCase):
             report = json.loads((result/'report.json').read_text())
             self.assertEqual(report['exact_curvature_zeros'], report['dimension']**2)
             self.assertLessEqual(report['dimension'], 600)
+            self.assertGreater(report['transfer_count'], 0)
+            self.assertGreaterEqual(report['transfer_uses'], 2*report['transfer_count'])
+            self.assertEqual(report['outputs'], report['direct_outputs']+report['firefly_outputs'])
+            if mode == 'auto':
+                self.assertEqual(report['backend'], 'blocks')
+                self.assertGreater(report['direct_outputs'], 0)
+                self.assertGreater(report['firefly_outputs'], 0)
+                self.assertTrue((result/'blocks.tsv').is_file())
             with (result/'connection.tsv').open('a') as file:
                 file.write('corrupt\n')
             self.assertIn('modified file', launch(*args, '--verify-only', expected=1))

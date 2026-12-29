@@ -4,6 +4,8 @@
 
 八个案例共用一个求解器。三圈有 `3ladder`、`3tennis`，四圈有 `4a` 到 `4f`，其中 `4d` 和 `4f` 各有两个原始输入。案例目录仅包含圈数和输入图。程序没有预设轮数表、目标维数或各轮的补点清单。
 
+稳定基准分别为 [全量重排版](https://github.com/RourouMa/dci-autoflow/tree/stable-eight-v1) 和 [增量版](https://github.com/RourouMa/dci-autoflow/tree/stable-eight-v2)。本分支增加逐块选后端、低圈公共映射合成和独立的[性能回归工具](benchmarks/README.md)。三个版本的输入图一致。
+
 ## 运行
 
 Linux，Python 3.10+ 标准库，支持 C++20 的 g++。解析计算需要系统可链接的 FLINT 3、GMP 和 MPFR 开发库，测试环境为 GCC 11.4、FLINT 3.1.2。以下命令从仓库根目录运行。
@@ -27,7 +29,8 @@ python3 run.py --all --jobs 24 --out runs/full --verify-only
 
 `--jobs` 是并发预算，最多 24。各族和各验证点独立运行，单个稀疏消元任务为单线程。FireFly 重构、精确曲率和换基检查共享同一并发预算。后两项按行并行，按固定行序汇总关系。大案例需要较多内存。内存紧张时可减小并发。单独验收双输入案例可使用 `--case 4d --case 4f`。
 
-- `--backend auto` 默认先定位数值 IBP，再生成选中行的符号运算图。有 RatRacer 且运算图至少 60,000 个节点时先用 FireFly，否则先试 FLINT 直接运算。有另一后端时可在失败后切换。这个阈值是计算代价的启发式估计。
+- `--backend auto` 先定位需要的数值 IBP，再生成选中行的符号运算图。配置 RatRacer 后，程序按系数块分配 FLINT 和 FireFly。未配置时全部交给 FLINT，大型案例建议配置 RatRacer。
+- `--inline-sources` 在符号回代时展开公共映射，便于检验延后合成的效果。`--expand-curvature` 在精确换基检验后额外展开最终系统的整个曲率矩阵。
 - `--backend direct` 仅用 FLINT 在有理函数域直接运算。大运算图的中间表达式可能很大。
 - `--backend firefly` 使用 RatRacer 和 FireFly 重构系数，然后由 FLINT 验收。
 - `--backend numeric` 仅用 C++ 求解数值系统，要求原覆盖在所选点的曲率为零。它不会执行下文的解析关系消去。
@@ -51,7 +54,7 @@ python3 run.py --case 3ladder --out runs/original --whole-pool --joint-sources
 - `--lower-cache DIR` 指定可跨输出目录共用的本地缓存。默认使用输出目录下的 `.lower-cache`。`--no-lower-cache` 只在当前求解中复用内存映射。首次运行允许没有缓存。各数值点始终独立搜索。
 - 缓存按代码、素数和首个坐标点隔离。通过解析验收后才发布到共享目录。读取时先校验 SHA-256。只有本次搜索生成的低圈行、列顺序和受保护代表元相同，才能跳过整个低圈消元。不同系统间逐个核对图、系数表达式和子映射，要求自由列仍然自由。载入后再用当前生成的方程回代。使用本地可信目录，缓存文件和计算输出都无需放进仓库。
 
-设置 `DCI_COLD_TEST=1` 后执行 `python3 -m unittest discover -s tests`，可附加一次从空目录开始的端到端测试。测试把同一张图分别作为内置案例和匿名输入运行，核对整块缓存命中和联合求解结果，比较补点决策、选中的 IBP、基底和解析矩阵，并验证篡改输出会触发失败。若已设置 `RATRACER_ROOT`，还会在两次运行间交叉比较直接运算和 FireFly。
+设置 `DCI_COLD_TEST=1` 后执行 `python3 -m unittest discover -s tests`，可附加一次从空目录开始的端到端测试。测试把同一张图分别作为内置案例和匿名输入运行，核对整块缓存命中和联合求解结果，比较补点决策、选中的 IBP、基底和解析矩阵，并验证篡改输出会触发失败。若已设置 `RATRACER_ROOT`，还会在两次运行间交叉比较直接运算和分块求值。
 
 设置 `DCI_ORBIT_TEST=1` 可附加图重标号测试。程序在第三个数值点 (31,37) 上对两个三圈输入各执行 24 次搜索，遍历 6 种内点置换和 4 种保持运动学的外点交换，逐族比较决策、基底和数值矩阵。两项附加测试可以一起执行。
 
@@ -83,7 +86,20 @@ python3 run.py --input /tmp/input.json --jobs 4 --out runs/custom
 
 [低圈预处理](src/lower.hpp) 在选中行恢复符号形式后，把所有项都低于输入圈数的方程单独消元。得到以纯低圈块自由列为坐标的三角映射。两项以内的映射直接代入，较宽的映射只保留一份定义，由所有混合行、两个微分方向和输入检验行共用。纯低圈块暂时无法消去的源项继续参加耦合求解。最终独立性仍需在完整系统中检验。
 
-[后端选择](run.py) 对整个运算图做一次决定。FLINT 可以直接计算内部运算图。另一条路径由 [RatRacer 适配器](analytic/trace.cpp) 导出并优化 trace，FireFly 重构消元后输出的有理函数。当前没有逐个系数预测次数或挑选后端。两个后端都交给 [解析检查器](analytic/algebra.cpp) 检验。
+## 按系数块选择后端
+
+对选中 IBP 恢复符号形式后，程序分离纯低圈方程和耦合方程，先独立约化低圈并尝试复用已验收的映射。耦合消元完成后，在低圈主元中提取仅含最终低圈自由列的公共映射 L。每个映射最多含 8 项，其权重必须至少被两个查询行使用才能延后合成。权重表达式按树展开超过 8,192 个运算时立即代回，保留同一行内部的抵消机会。
+
+对于两个方向和原始输入检验行，令 A 表示待验证的全部系数。B 收集未拆出的系数，W 为各行对公共映射的权重。输出运算图记录分块矩阵 `[B W; L 0]`。每一行在首点都按 `A = B + W L` 合成并与原始全池投影的值和两个偏导比较。
+
+1. [RatRacer 适配器](analytic/trace.cpp) 先优化整个运算图。[分块规则](analytic/routing.hpp) 按行、系数用途、列圈数和每 8 列的位置分组。程序分别估计优化后的运算数、分子分母次数和原始表达式规模，分数在 65,535 封顶。
+2. 对同一块，单个系数的运算数、次数分数、原始运算数分别不超过 768、96、4,096，且整块运算数之和不超过 4,096 时，FLINT 直接求值。其余块共同使用一次 FireFly 重构。两个后端各自删除不需要的运算。以上是统一的成本估计，求解器不读取案例名来选择策略。
+3. 若直接求值的某一步分子和分母的项数之和超过 2,000，程序将直接求值部分单独交给 FireFly，保留已经重构的结果。校验失败会使程序退出。
+4. [解析检查器](analytic/algebra.cpp) 核对每个非零输出的坐标、分配和完整性，随后在有理函数域中合成 B + W L。任何未映射源项仍由耦合方程求解。所有数值点都检验合成后矩阵的值及一阶导数。
+
+### 精确可积性
+
+程序首先直接计算原始矩阵的全部曲率 F，逐行消去独立关系，在两个方向上闭合这些关系。设消去冗余后的基底为 J，映射为 I = T J。检查器验证每一条生成关系乘 T 后严格为零、T 含单位子矩阵，并对所有原始行独立核对两个方向的 `∂T + T A新 = A原 T`。因此 `F原 T = T F新`。原始曲率行均已约化为生成关系的线性组合，所以 `F原 T = 0`。T 列满秩，推出 `F新 = 0`。该证明在有理函数域完成。对照模式 `--expand-curvature` 还直接计算新曲率的所有分量。原始输入的独立性和两个直接微分始终分别验收。
 
 ## 输出和验证范围
 
@@ -95,6 +111,8 @@ python3 run.py --input /tmp/input.json --jobs 4 --out runs/custom
 | `lower.tsv` | 低圈行数、主元、命中数、代入次数、保留源项及分阶段计时 |
 | `solver.log`、`selection.txt`、`circuit.txt` | 运行日志、定位到的生成序号及本次生成的运算图 |
 | `basis.txt`、`probes.txt`、`connection.txt` | 数值覆盖、输入及其检验图、稀疏系数和对 x、y 的一阶导数 |
+| `analytic/blocks.tsv`、`analytic/direct.txt` | 分块模式的输出坐标、复杂度和计划后端，以及直接求值所需的运算图 |
+| `analytic/sources.txt`、`analytic/transfer-map.tsv`、`analytic/weights.tsv` | 公共源图、L 和 W，按源图行号对应 |
 | `analytic/unreduced.tsv` | 解析约化后、消除覆盖冗余前的系数 |
 | `analytic/constraints.tsv`、`analytic/basis-map.tsv` | 约束及从最终基底到原覆盖的映射 |
 | `analytic/analytic-basis.txt`、`analytic/connection.tsv` | 最终图集及完整解析系统 |
@@ -109,7 +127,9 @@ python3 run.py --input /tmp/input.json --jobs 4 --out runs/custom
 
 `lower.tsv` 的 `block_hit` 表示跳过整个低圈消元，`cache_hits` 统计复用的主元映射。`map_uses` 是短映射在混合行和查询中的直接代入次数，`unique_maps_used` 是其中不同的映射数。`terms_in` 和 `terms_out` 只统计这些行的低圈项，保留的宽映射定义单独参与消元。
 
-## 增量版本的实测
+解析报告中的 `direct_outputs`、`firefly_outputs` 记录实际分工，`spilled_outputs` 记录超限转交的数量。若有转交，`blocks.tsv` 仍保留原始分配。`evaluation_seconds` 包含解析读取、直接求值和公共映射合成，`composition_seconds` 是其中的合成时间。`controls_seconds` 包括写出矩阵和核对各数值点。`certification_seconds` 记录完整曲率、消去冗余、独立回代和最终写出。`curvature_proof` 区分直接展开与通过换基证明两种验收方式。
+
+## 稳定增量版本的实测
 
 下表记录从输入图独立搜索的结果。两个点分别为 (11,17) 和 (19,23)。表中累计消元行数对应第一个点。搜索轮数和维数仅用于汇报。旧版与新版的主元顺序可能不同，消元行数的变化包含选基和补点路径的变化。
 

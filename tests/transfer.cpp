@@ -1,7 +1,6 @@
 // Exercise the production engine on small, known row spaces.
-#define main dci_engine_main
+#define DCI_ENGINE_LIBRARY
 #include "../src/search.cpp"
-#undef main
 #include <cassert>
 
 Graph label(int i) {

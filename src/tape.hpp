@@ -88,6 +88,24 @@ struct Tape {
     }
     return append(c, a, b);
   }
+  // A detached weight loses cancellations with the rest of its row.
+  // Keep large expressions inline. Stop at the budget, even for deep DAGs.
+  bool inexpensive(int node, unsigned budget = 8192) const {
+    std::vector<int> stack{node};
+    while (!stack.empty()) {
+      auto [op, a, b] = nodes.at(stack.back());
+      stack.pop_back();
+      if (op == 'c' || op == 'x' || op == 'y')
+        continue;
+      if (!budget)
+        return false;
+      --budget;
+      stack.push_back(a);
+      if (op != '/')
+        stack.push_back(b);
+    }
+    return true;
+  }
   void emit(std::ostream &t, const std::vector<Key> &out) const {
     std::vector<int> ren(nodes.size(), -1);
     for (auto v : out)

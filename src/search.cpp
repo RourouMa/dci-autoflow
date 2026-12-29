@@ -26,7 +26,7 @@ struct System {
   vector<F> scale;
   int rank = 0;
   size_t processed = 0;
-  bool cache_maps = false;
+  bool cache_maps = false, factor_outputs = true;
   bool incremental = true, shared_sources = true;
   size_t prefix = 0;
   int kept = 0;
@@ -325,23 +325,99 @@ struct System {
       compress_sources(queries, origins);
     auto solving = Clock::now();
     sparse();
-    vector<Tape::Key> outputs;
+    export_factors(basis, queries, old);
+    cerr << "coupled replay seconds " << elapsed(solving) << endl;
+    tape.enabled = false;
+  }
+
+  // Keep a shared lower transfer L outside the top solve. Output
+  // coordinates encode [B W; L 0]. The required connection and the
+  // input probes are B + W L. Only use solved, purely lower leaves.
+  // Residual mixed equations and all wide images stay in the elimination.
+  void export_factors(const Set &basis, const vector<Row> &queries,
+                      const vector<Row> &old) {
     map<Graph, int> col;
     for (auto g : basis)
       col[g] = col.size();
-    for (int i = 0; i < int(queries.size()); i++) {
-      auto r = project(queries[i]);
-      sort(r.begin(), r.end());
-      if (old[i] != r)
-        throw runtime_error("selected IBPs changed the full query");
-      for (auto [j, v] : r)
-        outputs.push_back({i, col.at(pool.graphs[j]), v.code});
-      if (i % 40 == 0)
-        cerr << "trace row " << i << " nodes " << tape.nodes.size() << endl;
+    int n = basis.size(), m = queries.size(), top = inputs.front().l;
+    vector<int> deferred(order.size(), -1);
+    vector<Row> images;
+    if (factor_outputs && shared_sources) {
+      for (int i = 0; i < rank; ++i) {
+        auto &r = piv[i];
+        if (pool.graphs[order[i]].l >= top || r.size() < 2 || r.size() > 9)
+          continue;
+        Row h;
+        for (auto [k, v] : r)
+          if (i != k) {
+            const Graph &g = pool.graphs[order[k]];
+            if (k < rank || g.l >= top || !col.contains(g)) {
+              h.clear();
+              break;
+            }
+            h.emplace_back(order[k], -v);
+          }
+        if (h.empty() || (h.size() == 1 && h[0].second.code <= 2))
+          continue;
+        deferred[i] = images.size();
+        images.push_back(move(h));
+      }
     }
-    cerr << "coupled replay seconds " << elapsed(solving) << endl;
+    vector<Row> partial;
+    vector<int> uses(images.size()), channel(images.size(), -1);
+    for (const Row &query : queries) {
+      partial.push_back(project(query, &deferred));
+      for (auto [j, v] : partial.back()) {
+        int z = deferred[id[j]];
+        if (z >= 0)
+          ++uses[z];
+      }
+    }
+    vector<Tape::Key> outputs;
+    ofstream sources("sources.txt");
+    int active = 0;
+    for (int i = 0; i < rank; ++i) {
+      int z = deferred[i];
+      if (z < 0 || uses[z] < 2)
+        continue;
+      sources << pool.graphs[order[i]] << "\n";
+      channel[z] = active++;
+      for (auto [j, w] : images[z])
+        outputs.push_back({m + channel[z], col.at(pool.graphs[j]), w.code});
+    }
+    sources.close();
+    if (!sources)
+      throw runtime_error("write lower labels");
+    for (int i = 0; i < m; ++i) {
+      Row base, check;
+      for (auto [j, v] : partial[i]) {
+        int z = deferred[id[j]];
+        if (z < 0)
+          base.emplace_back(j, v);
+        else if (channel[z] < 0) {
+          for (auto [k, w] : images[z])
+            base.emplace_back(k, v * w);
+        } else {
+          outputs.push_back({i, n + channel[z], v.code});
+          tape.enabled = false;
+          for (auto [k, w] : images[z])
+            check.emplace_back(k, v * w);
+          tape.enabled = true;
+        }
+      }
+      clean(base);
+      for (auto [j, v] : base)
+        outputs.push_back({i, col.at(pool.graphs[j]), v.code});
+      tape.enabled = false;
+      check.insert(check.end(), base.begin(), base.end());
+      clean(check);
+      if (check != old[i])
+        throw runtime_error("selected IBPs changed the full query");
+      tape.enabled = true;
+    }
+    cerr << "deferred transfers " << active << " outputs " << outputs.size()
+         << " nodes " << tape.nodes.size() << endl;
     tape.write(outputs);
-    tape.enabled = false;
   }
 
   // Sparse elimination with a degree bucket for each live column. Eliminate
@@ -541,7 +617,7 @@ struct System {
   }
   vector<F> sum;
   vector<uint64_t> bits;
-  Row project(Row r) {
+  Row project(Row r, const vector<int> *deferred = nullptr) {
     Row result;
     sum.resize(id.size());
     bits.resize((id.size() + 63) / 64);
@@ -561,7 +637,8 @@ struct System {
         sum[j] = 0;
         if (!v)
           continue;
-        if (piv[j].empty()) {
+        if (piv[j].empty() ||
+            (deferred && deferred->at(j) >= 0 && tape.inexpensive(v.code))) {
           result.emplace_back(order[j], v);
           continue;
         }
@@ -843,12 +920,15 @@ struct System {
     return false;
   }
 };
+#ifndef DCI_ENGINE_LIBRARY
 int main(int argc, char **argv) try {
   System s;
   for (int k = 5; k < argc; ++k) {
     string mode = argv[k];
     if (mode == "--whole-pool")
       s.incremental = false;
+    else if (mode == "--inline-sources")
+      s.factor_outputs = false;
     else if (mode == "--cache-maps")
       s.cache_maps = true;
     else if (mode == "--joint-sources")
@@ -869,3 +949,5 @@ int main(int argc, char **argv) try {
   cerr << e.what() << endl;
   return 1;
 }
+
+#endif

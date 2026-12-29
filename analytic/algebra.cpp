@@ -100,8 +100,8 @@ struct Node {
   char op;
   int a, b;
 };
-Matrix direct(int rows, size_t limit) {
-  ifstream f("circuit.txt");
+Matrix direct(int rows, size_t limit, const string &file = "circuit.txt") {
+  ifstream f(file);
   size_t n, m;
   require(bool(f >> n >> m), "missing circuit");
   vector<Node> nodes(n);
@@ -156,11 +156,12 @@ Matrix direct(int rows, size_t limit) {
   }
   Matrix out(rows);
   for (auto [r, c, i] : results)
-    out.at(r)[c] = q.at(i);
+    require(out.at(r).emplace(c, q.at(i)).second,
+            "duplicate direct coefficient");
   cerr << "direct nodes " << n << " peak terms " << peak << endl;
   return out;
 }
-Matrix firefly(int rows) {
+Matrix firefly(int rows, int expected) {
   ifstream f("firefly.txt");
   require(bool(f), "missing FireFly output");
   string record;
@@ -183,10 +184,7 @@ Matrix firefly(int rows) {
     require(out.at(i).emplace(j, move(q)).second, "duplicate output");
     n++;
   }
-  ifstream trace("circuit.txt");
-  int ops, expected;
-  require(bool(trace >> ops >> expected) && expected == n,
-          "incomplete FireFly output");
+  require(expected == n, "incomplete FireFly output");
   return out;
 }
 int countlines(const string &name) {
@@ -204,11 +202,25 @@ void anchor(const Matrix &A, const string &path, long x, long y) {
   nmod_t mod;
   nmod_init(&mod, prime);
   mp_limb_t pt[2] = {(mp_limb_t)x, (mp_limb_t)y};
-  auto eval = [&](const Q &v) -> long {
-    auto a = fmpz_mpoly_evaluate_all_nmod(&v.z->num, pt, ctx, mod);
-    auto b = fmpz_mpoly_evaluate_all_nmod(&v.z->den, pt, ctx, mod);
-    require(b != 0, "pole at validation point");
-    return nmod_div(a, b, mod);
+  // Evaluate numerator and denominator jets, avoiding polynomial GCDs
+  // on rational derivatives that are needed only at the control point.
+  auto eval = [&](const Q &v) {
+    auto at = [&](const auto *poly) {
+      return fmpz_mpoly_evaluate_all_nmod(poly, pt, ctx, mod);
+    };
+    auto den = at(&v.z->den);
+    require(den != 0, "pole at validation point");
+    auto value = nmod_div(at(&v.z->num), den, mod);
+    array<long, 3> result{long(value), 0, 0};
+    Q scratch;
+    for (int axis = 0; axis < 2; ++axis) {
+      fmpz_mpoly_derivative(&scratch.z->num, &v.z->num, axis, ctx);
+      auto num = at(&scratch.z->num);
+      fmpz_mpoly_derivative(&scratch.z->num, &v.z->den, axis, ctx);
+      auto sub = nmod_mul(value, at(&scratch.z->num), mod);
+      result[axis + 1] = nmod_div(nmod_sub(num, sub, mod), den, mod);
+    }
+    return result;
   };
   map<pair<int, int>, array<long, 3>> reference;
   ifstream f(path);
@@ -220,7 +232,7 @@ void anchor(const Matrix &A, const string &path, long x, long y) {
   for (int k = 0; k < int(A.size()); k++)
     for (const auto &[l, b] : A[k]) {
       auto key = make_pair(k, l);
-      array<long, 3> z{eval(b), eval(b.derivative(0)), eval(b.derivative(1))};
+      auto z = eval(b);
       require(reference.count(key) && reference.at(key) == z,
               "jet mismatch at " + to_string(k) + "," + to_string(l));
       reference.erase(key);
@@ -402,38 +414,164 @@ void certify(const Matrix &raw, int n, int m) {
   Matrix change(n), A;
   for (int j = 0; j < n; j++)
     change[j] = project({{j, Q(1)}});
-  for (int d = 0; d < 2; d++)
-    for (int j : keep)
-      A.push_back(project(raw.at(j + d * n)));
+  // The retained rows form an identity minor of T. Every raw
+  // curvature row was either reduced to zero or inserted into r.eq.
+  // Check the entire generating set annihilates T over Q(x,y).
+  for (int i = 0; i < k; ++i) {
+    auto &row = change.at(keep[i]);
+    require(row.size() == 1 && (row.at(i) - Q(1)).zero(),
+            "rank deficient change");
+  }
+  for (const auto &relation : r.eq) {
+    Row residual;
+    for (auto &[j, c] : relation)
+      add(residual, change.at(j), c);
+    require(residual.empty(), "relation did not descend");
+  }
+  A.resize(2 * k);
+  each_row(2 * k,
+           [&](int i) { A[i] = project(raw.at(keep[i % k] + (i / k) * n)); });
   for (int j = 0; j < m * 3; j++)
     A.push_back(project(raw.at(2 * n + j)));
   // All old differential equations must be identities in the new coordinates.
   each_row(n, [&](int j) {
     for (int d = 0; d < 2; d++) {
       Row z = covariant(change[j], A, k, d);
-      add(z, project(raw.at(j + d * n)), -1);
+      // Multiply the original row by T independently. Do not reuse
+      // project() or the already assembled right-hand side here.
+      for (const auto &[source, c] : raw.at(j + d * n)) {
+        if (cols.at(source) >= 0)
+          put(z, cols[source], Q() - c);
+        else
+          add(z, change.at(source), Q() - c);
+      }
       require(z.empty(), "original system does not descend");
     }
   });
   probes(A, k, m);
-  if (!r.piv.empty())
+  // The descent identities imply F_raw T = T F_new. All generators
+  // annihilate T and T has an identity minor, so F_new vanishes exactly.
+  // An optional second expansion independently tests the same identity.
+  bool expand = getenv("DCI_EXPAND_CURVATURE") != nullptr;
+  if (!r.piv.empty() && expand)
     curvature(A, k, [](int, Row) { throw runtime_error("nonflat quotient"); });
+  cerr << "curvature proof "
+       << (r.piv.empty() || expand ? "expanded" : "descent") << " raw defects "
+       << defects.size() << " constraints " << r.eq.size() << endl;
   require(k <= 600, "finite cover exceeds 600");
   save("basis-map.tsv", change);
   save("connection.tsv", A);
   cerr << "exact curvature " << k * k << " zeros, dimension " << k
        << ", removed " << r.piv.size() << endl;
 }
+// The trace describes a rectangular block matrix [ B W ; L 0 ].
+// Require a one-to-one assignment of every output to a backend before
+// performing any products. This catches omissions even for cancelling terms.
+Matrix evaluate(const string &mode, int rows, int n, size_t limit) {
+  ifstream source("sources.txt");
+  require(bool(source), "missing transfer labels");
+  string line;
+  int count = 0;
+  while (getline(source, line))
+    if (!line.empty())
+      ++count;
+  int total = rows + count;
+  ifstream trace("circuit.txt");
+  int ops, expected;
+  require(bool(trace >> ops >> expected) && expected > 0, "missing readouts");
+  bool split = mode == "blocks" || mode == "spill";
+  Matrix small(total), large(total);
+  map<pair<int, int>, string> plan;
+  int nf = mode == "firefly" ? expected : 0;
+  if (split) {
+    ifstream block("blocks.tsv");
+    require(bool(getline(block, line)), "missing block manifest");
+    int r, c, tile, loops, work, degree, native;
+    string kind, route;
+    while (block >> r >> c >> tile >> kind >> loops >> work >> degree >>
+           native >> route) {
+      require(route == "direct" || route == "firefly", "invalid backend");
+      if (mode == "spill")
+        route = "firefly";
+      require(plan.emplace(make_pair(r, c), route).second,
+              "duplicate planned output");
+      nf += route == "firefly";
+    }
+    require(block.eof() && int(plan.size()) == expected, "incomplete plan");
+  }
+  if (nf < expected)
+    small = direct(total, limit, split ? "direct.txt" : "circuit.txt");
+  if (nf)
+    large = firefly(total, nf);
+  int received = 0;
+  for (int r = 0; r < total; ++r) {
+    for (const auto *part : {&small, &large})
+      for (auto &[c, q] : (*part)[r]) {
+        require(c >= 0 && c < (r < rows ? n + count : n),
+                "invalid coefficient column");
+        if (split)
+          require(plan.at({r, c}) == (part == &small ? "direct" : "firefly"),
+                  "misrouted output");
+        ++received;
+      }
+    small[r].merge(large[r]);
+    require(large[r].empty(), "duplicate backend output");
+  }
+  require(received == expected, "coefficient count");
+  auto start = chrono::steady_clock::now();
+  Matrix result(rows);
+  // Store only W and L, without duplicating the large B matrix.
+  Matrix weights(rows), transfer(count);
+  for (int i = 0; i < count; ++i)
+    transfer[i] = move(small[rows + i]);
+  vector<int> consumers(count);
+  for (int r = 0; r < rows; ++r)
+    for (auto it = small[r].lower_bound(n); it != small[r].end(); ++it)
+      ++consumers.at(it->first - n);
+  for (int i = 0; i < count; i++)
+    require(consumers[i] >= 2 && !transfer[i].empty(),
+            "unused or empty transfer");
+  each_row(rows, [&](int r) {
+    Row out;
+    for (auto &[c, q] : small[r]) {
+      if (c < n)
+        put(out, c, move(q));
+      else {
+        add(out, transfer.at(c - n), q);
+        weights[r].emplace(c - n, move(q));
+      }
+    }
+    result[r] = move(out);
+  });
+  cerr << "maps " << count << " uses "
+       << accumulate(consumers.begin(), consumers.end(), 0)
+       << " composition seconds "
+       << chrono::duration<double>(chrono::steady_clock::now() - start).count()
+       << endl;
+  save("transfer-map.tsv", transfer);
+  save("weights.tsv", weights);
+  return result;
+}
 void solve(string mode, size_t bound, int argc, char **argv) {
   int n = countlines("basis.txt"), m = countlines("probes.txt"),
       rows = 2 * n + 3 * m;
-  Matrix A = mode == "direct" ? direct(rows, bound) : firefly(rows);
+  auto start = chrono::steady_clock::now();
+  auto stage = [&](const char *name) {
+    auto now = chrono::steady_clock::now();
+    cerr << name << " seconds " << chrono::duration<double>(now - start).count()
+         << endl;
+    start = now;
+  };
+  Matrix A = evaluate(mode, rows, n, bound);
+  stage("evaluation");
   save("unreduced.tsv", A);
   for (int i = 3; i < argc; i += 3) {
     require(i + 2 < argc, "incomplete control");
     anchor(A, argv[i], stol(argv[i + 1]), stol(argv[i + 2]));
   }
+  stage("controls");
   certify(A, n, m);
+  stage("certification");
 }
 int main(int argc, char **argv) try {
   if (argc < 6)
