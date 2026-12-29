@@ -1,4 +1,4 @@
-#include "policy.hpp"
+#include "lower.hpp"
 #include <random>
 using namespace dci;
 struct System {
@@ -24,13 +24,26 @@ struct System {
   vector<Row> parents;
   vector<int> owner;
   vector<F> scale;
-  void begin_lookup() {
-    if (!collect)
-      return;
-    parents.clear();
-    parents.resize(equations.size());
-    owner.assign(pool.graphs.size(), -1);
-    scale.assign(owner.size(), 0);
+  int rank = 0;
+  size_t processed = 0;
+  bool cache_maps = false;
+  bool incremental = true, shared_sources = true;
+  size_t prefix = 0;
+  int kept = 0;
+  double projection_seconds = 0, elimination_seconds = 0;
+  using Clock = chrono::steady_clock;
+  static double elapsed(Clock::time_point start) {
+    return chrono::duration<double>(Clock::now() - start).count();
+  }
+  vector<int> blocks;
+
+  // Given sum(z_j * column_j), express its pivot coefficients in this prefix.
+  void forward(vector<F> &z, int limit) const {
+    for (int j = 0; j < limit; ++j)
+      if (z[j])
+        for (auto [k, a] : piv[j])
+          if (k != j && k < limit)
+            z[k] = z[k] - z[j] * a;
   }
   vector<int> locate(const vector<Row> &queries) {
     vector<F> z(order.size());
@@ -40,23 +53,218 @@ struct System {
       for (auto [j, a] : r)
         z[id.at(j)] = z[id.at(j)] + a * weight;
     }
-    for (int j = 0; j < int(order.size()); j++)
-      if (z[j] && owner[j] >= 0) {
-        for (auto [k, a] : piv[j])
-          if (k != j)
-            z[k] = z[k] - z[j] * a;
-      }
+    forward(z, rank);
     vector<int> used;
-    for (int j = int(order.size()) - 1; j >= 0; --j)
-      if (z[j] && owner[j] >= 0) {
-        int i = owner[j];
-        used.push_back(i);
-        F x = z[j] * scale[j];
-        for (auto [k, a] : parents[i])
-          z[k] = z[k] - x * a;
+    // A delta row enters its own block already reduced by the prefix. For
+    // provenance, undo those projections in a single weighted sweep per block.
+    int end = rank;
+    for (auto it = blocks.rbegin(); it != blocks.rend(); ++it) {
+      int first = *it;
+      vector<F> correction;
+      if (first)
+        correction.resize(first);
+      for (int j = end - 1; j >= first; --j)
+        if (z[j]) {
+          int i = owner[j];
+          used.push_back(i);
+          F x = z[j] * scale[j];
+          for (auto [k, a] : parents[i])
+            z[k] = z[k] - x * a;
+          if (first)
+            for (auto [c, v] : equations[i]) {
+              int k = id[c];
+              if (k < first)
+                correction[k] = correction[k] + x * v;
+            }
+        }
+      if (first) {
+        forward(correction, first);
+        for (int j = 0; j < first; j++)
+          z[j] = z[j] - correction[j];
       }
+      end = first;
+    }
     sort(used.begin(), used.end());
     return used;
+  }
+
+  // Build T on the pure lower equations before solving any coupled row.
+  // Free lower columns are coordinates, including those not yet in a
+  // lower equation. Their remaining relations stay in the coupled solve.
+  void compress_sources(vector<Row> &queries,
+                        const vector<LowerMap::Origin> &origins) {
+    auto started = Clock::now();
+    int top = inputs.front().l;
+    System lower;
+    lower.inputs = inputs;
+    lower.prefer = prefer;
+    vector<Row> mixed;
+    vector<int> global;
+    unordered_map<int, int> local_id;
+    ostringstream signature;
+    for (size_t entry = 0; entry < equations.size(); ++entry) {
+      auto &r = equations[entry];
+      if (any_of(r.begin(), r.end(),
+                 [&](auto t) { return pool.graphs[t.first].l >= top; })) {
+        mixed.push_back(move(r));
+        continue;
+      }
+      if (cache_maps) {
+        auto &[graph, local, slot] = origins.at(entry);
+        signature << graph << ' ' << local << ' ' << slot << ' ';
+      }
+      for (auto &[j, v] : r) {
+        auto [it, fresh] = local_id.try_emplace(j, int(global.size()));
+        if (fresh) {
+          global.push_back(j);
+          lower.pool.graphs.push_back(pool.graphs[j]);
+        }
+        j = it->second;
+      }
+      sort(r.begin(), r.end());
+      lower.equations.push_back(move(r));
+    }
+    equations = move(mixed);
+    LowerMap m;
+    vector<string> paths;
+    string reused;
+    if (cache_maps && !lower.equations.empty()) {
+      signature << '|';
+      for (auto &g : lower.pool.graphs)
+        signature << g << ' ' << prefer.contains(g) << ' ';
+      m.signature = signature.str();
+      ifstream catalog("lower.paths");
+      string path;
+      while (getline(catalog, path)) {
+        if (m.restore(path, true)) {
+          reused = path;
+          break;
+        }
+        paths.push_back(path);
+      }
+    }
+    auto elimination = 0.0;
+    if (reused.empty()) {
+      auto start = Clock::now();
+      lower.sparse();
+      elimination = elapsed(start);
+      m.rank = lower.rank;
+      m.cached.resize(m.rank);
+      m.rules.resize(m.rank);
+      m.images.resize(m.rank);
+      for (int j : lower.order)
+        m.labels.push_back(lower.pool.graphs[j]);
+      for (int i = 0; i < m.rank; ++i)
+        for (auto [j, v] : lower.piv[i])
+          if (j != i)
+            m.rules[i].emplace_back(j, v);
+      for (auto &path : paths) {
+        if (m.hits == size_t(m.rank))
+          break;
+        m.restore(path, false);
+      }
+    } else {
+      // Rebuild the permutation for this pool, then audit the cached
+      // triangular basis against ALL freshly generated lower rows.
+      if (m.labels.size() != global.size() ||
+          size_t(m.rank) != lower.equations.size())
+        throw runtime_error("inconsistent lower cache rank");
+      lower.id.assign(global.size(), -1);
+      lower.piv.resize(global.size());
+      for (int i = 0; i < int(global.size()); ++i) {
+        int j = local_id.at(pool.ids.at(m.labels[i]));
+        if (lower.id[j] != -1)
+          throw runtime_error("duplicate lower label");
+        lower.id[j] = i;
+        lower.order.push_back(j);
+        if (i < m.rank) {
+          lower.piv[i] = m.rules[i];
+          lower.piv[i].emplace_back(i, F(1));
+        }
+      }
+    }
+    m.solve();
+    if (!reused.empty())
+      filesystem::copy_file(reused, "lower.cache");
+    else if (cache_maps && m.rank && size_t(m.rank) == lower.equations.size())
+      m.save("lower.cache");
+    auto prepared = elapsed(started);
+    tape.enabled = false;
+    lower.audit(true);
+    for (int i = 0; i < m.rank; ++i) {
+      Row h;
+      for (auto [k, w] : m.images[i])
+        h.emplace_back(lower.order[k], w);
+      if (lower.sample(h) != lower.values[lower.order[i]])
+        throw runtime_error("lower map replay");
+    }
+    tape.enabled = true;
+    auto verified = elapsed(started);
+    set<int> used, retained;
+    size_t before = 0, after = 0;
+    auto apply = [&](Row &r) {
+      Row h;
+      bool changed = false;
+      for (auto [j, v] : r) {
+        if (pool.graphs[j].l >= top) {
+          h.emplace_back(j, v);
+          continue;
+        }
+        ++before;
+        auto it = local_id.find(j);
+        if (it == local_id.end() || lower.id[it->second] >= m.rank ||
+            m.keep[lower.id[it->second]]) {
+          h.emplace_back(j, v);
+          continue;
+        }
+        int key = lower.id[it->second];
+        ++m.uses;
+        used.insert(key);
+        changed = true;
+        for (auto [c, w] : m.images[key])
+          h.emplace_back(global[lower.order[c]], v * w);
+      }
+      if (changed) {
+        clean(h);
+        r.swap(h);
+      }
+      for (auto [j, v] : r)
+        if (pool.graphs[j].l < top) {
+          retained.insert(j);
+          ++after;
+        }
+    };
+    for (auto &r : equations)
+      apply(r);
+    for (auto &r : queries)
+      apply(r);
+    // A wide map stays as one common intermediate instead of
+    // multiplying its terms by the number of appearances.
+    for (int i = 0; i < m.rank; ++i)
+      if (m.keep[i]) {
+        Row r{{global[lower.order[i]], F(1)}};
+        for (auto [k, w] : m.images[i])
+          r.emplace_back(global[lower.order[k]], -w);
+        clean(r);
+        equations.push_back(move(r));
+      }
+    double total = elapsed(started);
+    ofstream stats("lower.tsv");
+    stats << "rows\tpivots\tcache_hits\tblock_hit\tmap_uses\tunique_maps_"
+             "used\tretained_"
+             "sources\tterms_in\tterms_out\telimination_seconds\tmap_"
+             "seconds\tcheck_seconds\tapply_seconds\ttotal_seconds\n"
+          << lower.equations.size() << '\t' << m.rank << '\t' << m.hits << '\t'
+          << !reused.empty() << '\t' << m.uses << '\t' << used.size() << '\t'
+          << retained.size() << '\t' << before << '\t' << after << '\t'
+          << elimination << '\t' << prepared - elimination << '\t'
+          << verified - prepared << '\t' << total - verified << '\t' << total
+          << endl;
+    if (!stats)
+      throw runtime_error("lower statistics write");
+    cerr << "lower maps " << m.rank << " hits " << m.hits << " uses " << m.uses
+         << " terms " << before << " -> " << after << " seconds " << total
+         << endl;
   }
   void trace_queries(const Set &basis, vector<Row> &queries) {
     vector<Row> old;
@@ -70,6 +278,7 @@ struct System {
     cerr << "located " << used.size() << " of " << equations.size()
          << " native IBPs" << endl;
     vector<Row> selected;
+    vector<LowerMap::Origin> origins;
     ofstream ids("selection.txt");
     tape.enabled = true;
     size_t pos = 0;
@@ -93,6 +302,8 @@ struct System {
           throw runtime_error("symbolic IBP mismatch");
         ids << k << " " << seed.local << " " << k - first << " " << seed.top
             << "\n";
+        if (cache_maps)
+          origins.emplace_back(seed.top, seed.local, k - first);
         selected.push_back(move(fresh[k - first]));
       }
     }
@@ -110,6 +321,9 @@ struct System {
     scale.clear();
     prefer = basis;
     tape.enabled = true;
+    if (shared_sources)
+      compress_sources(queries, origins);
+    auto solving = Clock::now();
     sparse();
     vector<Tape::Key> outputs;
     map<Graph, int> col;
@@ -125,6 +339,7 @@ struct System {
       if (i % 40 == 0)
         cerr << "trace row " << i << " nodes " << tape.nodes.size() << endl;
     }
+    cerr << "coupled replay seconds " << elapsed(solving) << endl;
     tape.write(outputs);
     tape.enabled = false;
   }
@@ -133,9 +348,56 @@ struct System {
   // higher loops first, then lower sectors, then the input labels.
   // The final stage can still remove a redundant preferred direction.
   void sparse() {
-    begin_lookup();
     const int n = pool.graphs.size();
-    auto a = equations;
+    auto start_time = Clock::now();
+    // Amortize the ordering on small extensions. A larger batch
+    // reopens every pivot (including the protected columns).
+    const bool reuse = incremental && !tape.enabled && processed && rank &&
+                       processed <= equations.size() &&
+                       (equations.size() - processed) * 8 <= processed;
+    const size_t start = reuse ? processed : 0;
+    int frozen = reuse ? rank : 0;
+    prefix = start;
+    kept = frozen;
+    if (!reuse) {
+      blocks.clear();
+      parents.clear();
+      owner.clear();
+      scale.clear();
+      order.clear();
+      id.clear();
+      piv.clear();
+    }
+    if (collect) {
+      blocks.push_back(frozen);
+      parents.resize(equations.size());
+      owner.resize(n, -1);
+      scale.resize(n);
+    }
+    vector<Row> a;
+    a.reserve(equations.size() - start);
+    if (reuse) {
+      for (int i = id.size(); i < n; i++) {
+        id.push_back(i);
+        order.push_back(i);
+      }
+      piv.resize(n);
+      for (size_t i = start; i < equations.size(); ++i) {
+        auto h = project(equations[i]);
+        sort(h.begin(), h.end());
+        a.push_back(move(h));
+      }
+      // Only the old free tail needs new labels. Pivot positions never move.
+      for (int i = 0; i < frozen; ++i)
+        for (auto &[j, x] : piv[i])
+          j = order[j];
+      order.resize(frozen);
+    } else
+      a = equations;
+    processed = equations.size();
+    projection_seconds = reuse ? elapsed(start_time) : 0;
+    cerr << "incremental prefix " << start << " rows " << a.size() << " frozen "
+         << frozen << endl;
     vector<vector<int>> use(n);
     vector<int> deg(n), prev(n, -1), next(n, -1), head(a.size() + 1, -1);
     int low = head.size();
@@ -179,9 +441,9 @@ struct System {
         level[i] = prefer.contains(g) ? 2 : (g.l == inputs.front().l ? 0 : 1);
       groups[level[i]].push_back(i);
     }
-    order.clear();
     id.assign(n, -1);
-    piv.clear();
+    for (int i = 0; i < frozen; i++)
+      id[order[i]] = i;
     piv.resize(n);
     size_t work = 0;
     auto lookup = [](Row &r, int j) {
@@ -223,7 +485,7 @@ struct System {
         auto &r = piv[t];
         F z = inv(lookup(r, j));
         if (collect) {
-          owner[t] = k;
+          owner[t] = start + k;
           scale[t] = z;
         }
         for (auto &[c, v] : r) {
@@ -237,7 +499,7 @@ struct System {
             continue;
           Row h = move(a[i]);
           if (collect)
-            parents[i].emplace_back(t, x);
+            parents[start + i].emplace_back(t, x);
           a[i] = sum_rows(h, r, -x);
           auto &after = a[i];
           size_t m = 0, u = 0;
@@ -264,6 +526,7 @@ struct System {
           throw runtime_error("dense core");
       }
     }
+    rank = order.size();
     last_work = work;
     cerr << "rank " << order.size() << " of " << n << " work " << work << endl;
     for (int j = 0; j < n; j++)
@@ -274,6 +537,7 @@ struct System {
     for (auto &r : piv)
       for (auto &[j, x] : r)
         j = id[j];
+    elimination_seconds = elapsed(start_time);
   }
   vector<F> sum;
   vector<uint64_t> bits;
@@ -281,21 +545,22 @@ struct System {
     Row result;
     sum.resize(id.size());
     bits.resize((id.size() + 63) / 64);
-    size_t first = bits.size();
+    size_t first = bits.size(), last = 0;
     for (auto [j, v] : r) {
       int k = id.at(j);
       sum[k] = mod(sum[k] + v);
       bits[k / 64] |= uint64_t(1) << (k % 64);
       first = min(first, size_t(k / 64));
+      last = max(last, size_t(k / 64 + 1));
     }
-    for (size_t w = first; w < bits.size(); w++)
+    for (size_t w = first; w < last; w++)
       while (bits[w]) {
         int j = int(64 * w + countr_zero(bits[w]));
         bits[w] &= bits[w] - 1;
         F v = sum[j];
+        sum[j] = 0;
         if (!v)
           continue;
-        sum[j] = 0;
         if (piv[j].empty()) {
           result.emplace_back(order[j], v);
           continue;
@@ -304,6 +569,7 @@ struct System {
           if (k != j) {
             sum[k] = mod(sum[k] - v * x);
             bits[k / 64] |= uint64_t(1) << (k % 64);
+            last = max(last, size_t(k / 64 + 1));
           }
       }
     return result;
@@ -340,7 +606,7 @@ struct System {
         z[i] = z[i] + c * values.at(j)[i];
     return z;
   }
-  void audit() {
+  void audit(bool lower = false) {
     mt19937_64 rng(20261228);
     values.resize(order.size());
     for (int j = int(order.size()) - 1; j >= 0; j--) {
@@ -367,8 +633,8 @@ struct System {
     for (auto &r : equations)
       if (sample(r) != Samples{})
         throw runtime_error("IBP replay failed");
-    cerr << "checked " << equations.size() << " equations on 2 assignments"
-         << endl;
+    cerr << (lower ? "lower checked " : "checked ") << equations.size()
+         << " equations on 2 assignments" << endl;
   }
   void export_matrix(const Set &basis) {
     audit();
@@ -440,7 +706,9 @@ struct System {
     request.insert(prefer.begin(), prefer.end());
     ofstream log("rounds.tsv"), decisions("decisions.tsv");
     log << "round\tseeds\tlocal\trows\tcolumns\twork\tqueried\tcandidates\tunsa"
-           "fe\tresidual_rank\tmax_cost\tproposed\taccepted\tseconds\n";
+           "fe\tresidual_rank\tmax_cost\tproposed\taccepted\tseconds\tprefix_"
+           "rows\tkept_pivots\tnew_pivots\tprojection_seconds\telimination_"
+           "seconds\n";
     decisions << "round\taction\tgrowth_rank\toutward\tcost\tgraph\n";
     for (int round = 0; round < steps; round++) {
       auto started = chrono::steady_clock::now();
@@ -514,6 +782,7 @@ struct System {
         }
         choices.push_back(t);
       }
+
       bool accept = complete && !basis.empty() && basis.size() <= cover_limit;
       sort(choices.begin(), choices.end(),
            [](auto &a, auto &b) { return a.score() < b.score(); });
@@ -553,7 +822,8 @@ struct System {
           << '\t' << (accept ? basis.size() : 0) << '\t'
           << chrono::duration<double>(chrono::steady_clock::now() - started)
                  .count()
-          << endl;
+          << '\t' << prefix << '\t' << kept << '\t' << (rank - kept) << '\t'
+          << projection_seconds << '\t' << elimination_seconds << endl;
       decisions.flush();
       if (!log || !decisions)
         throw runtime_error("decision log write");
@@ -575,6 +845,17 @@ struct System {
 };
 int main(int argc, char **argv) try {
   System s;
+  for (int k = 5; k < argc; ++k) {
+    string mode = argv[k];
+    if (mode == "--whole-pool")
+      s.incremental = false;
+    else if (mode == "--cache-maps")
+      s.cache_maps = true;
+    else if (mode == "--joint-sources")
+      s.shared_sources = false;
+    else
+      throw runtime_error("unknown engine mode");
+  }
   s.tracing = argc > 4 && string(argv[4]) == "trace";
   coord[0] = variable(argc > 2 ? stoi(argv[2]) : 11, 0);
   coord[1] = variable(argc > 3 ? stoi(argv[3]) : 17, 1);

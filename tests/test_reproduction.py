@@ -28,16 +28,31 @@ class Reproduction(unittest.TestCase):
                 self.assertEqual(proc.returncode, expected, proc.stdout)
                 return proc.stdout
 
-            launch('--case', '3ladder', '--backend', 'direct', '--out', catalog)
+            cache = temp/'lower maps'
+            launch('--case', '3ladder', '--backend', 'direct', '--out', catalog,
+                   '--lower-cache', cache)
+            original = json.loads((catalog/'3ladder/11-17-trace/report.json').read_text())
+            self.assertGreater(original['incremental_rounds'], 0)
+            self.assertGreater(original['lower']['map_uses'], original['lower']['unique_maps_used'])
+            self.assertEqual(original['lower']['block_hit'], 0)
             # The solver sees the same graph without a family label. Exercise
             # a second analytic backend whenever it is installed.
             mode = 'firefly' if os.environ.get('RATRACER_ROOT') else 'direct'
-            args = ['--input', input_path, '--backend', mode, '--out', unknown]
+            args = ['--input', input_path, '--backend', mode, '--out', unknown,
+                    '--lower-cache', cache]
             launch(*args)
             launch(*args, '--verify-only')
+            warm = json.loads((unknown/'custom/11-17-trace/report.json').read_text())
+            self.assertEqual(warm['lower']['block_hit'], 1)
+            self.assertEqual(warm['lower']['pivots'], warm['lower']['cache_hits'])
+            self.assertEqual(warm['lower']['elimination_seconds'], 0)
+            control = temp/'joint'
+            launch('--input', input_path, '--backend', 'direct', '--out', control, '--joint-sources')
             for rel in ('11-17-trace/decisions.tsv', '11-17-trace/selection.txt',
                         'analytic/analytic-basis.txt', 'analytic/connection.tsv'):
                 self.assertEqual((catalog/'3ladder'/rel).read_bytes(),
+                                 (unknown/'custom'/rel).read_bytes(), rel)
+                self.assertEqual((control/'custom'/rel).read_bytes(),
                                  (unknown/'custom'/rel).read_bytes(), rel)
             result = unknown/'custom/analytic'
             report = json.loads((result/'report.json').read_text())

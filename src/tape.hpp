@@ -88,7 +88,7 @@ struct Tape {
     }
     return append(c, a, b);
   }
-  void write(const std::vector<Key> &out) const {
+  void emit(std::ostream &t, const std::vector<Key> &out) const {
     std::vector<int> ren(nodes.size(), -1);
     for (auto v : out)
       ren.at(v[2]) = 0;
@@ -105,7 +105,6 @@ struct Tape {
     for (int &j : ren)
       if (j == 0)
         j = n++;
-    std::ofstream t("circuit.txt");
     t << n << " " << out.size() << "\n";
     for (size_t j = 0; j < nodes.size(); j++)
       if (ren[j] >= 0) {
@@ -118,6 +117,10 @@ struct Tape {
       }
     for (auto [i, j, k] : out)
       t << i << " " << j << " " << ren.at(k) << "\n";
+  }
+  void write(const std::vector<Key> &out) const {
+    std::ofstream t("circuit.txt");
+    emit(t, out);
     t.close();
     if (!t)
       throw std::runtime_error("circuit write failed");

@@ -97,10 +97,41 @@ def build(work, rr, numeric):
                         '-o', work/'trace'], check=True)
 
 
-def discover(work, d, case, xy, trace, strict, rounds):
+def lower_paths(cache):
+    """Use only complete, content-addressed files in this solver namespace."""
+    if cache is None:
+        return []
+    return [str(p) for p in sorted(cache.glob('*.lower-map'))
+            if re.fullmatch('[0-9a-f]{64}', p.stem) and p.is_file()
+            and digest_file(p) == p.stem]
+
+
+def publish_lower(cache, source, checksum):
+    """Readers see either the old file or a complete, validated new shard."""
+    cache.mkdir(parents=True, exist_ok=True)
+    target = cache/f'{checksum}.lower-map'
+    if target.is_file() and digest_file(target) == checksum:
+        return
+    with tempfile.TemporaryDirectory(dir=cache) as tmp:
+        out = Path(tmp)/'transfer'
+        shutil.copyfile(source, out)
+        require(digest_file(out) == checksum, 'lower cache changed during publication')
+        out.replace(target)
+
+
+def discover(work, d, case, xy, trace, strict, rounds, whole_pool=False,
+             joint_sources=False, cache=None):
     data = lines([[case['loops'], *g] for g in case['targets']])
-    cmd = [work/'engine', str(rounds), *map(str, xy)]
-    seconds = execute(cmd + (['trace'] if trace else []), d, 'solver.log', data)
+    cmd = [work/'engine', str(rounds), *map(str, xy), 'trace' if trace else 'numeric']
+    if whole_pool:
+        cmd.append('--whole-pool')
+    if trace and joint_sources:
+        cmd.append('--joint-sources')
+    if trace and not joint_sources and cache is not None:
+        cmd.append('--cache-maps')
+        (d/'lower.paths').write_text(''.join(path + '\n' for path in lower_paths(cache)))
+    seconds = execute(cmd, d, 'solver.log', data)
+    (d/'lower.paths').unlink(missing_ok=True)
     result = verify(d, case, strict=strict)
     log = (d/'solver.log').read_text()
     audit = re.findall(r'^checked (\d+) equations on 2 assignments$', log, re.M)
@@ -115,7 +146,25 @@ def discover(work, d, case, xy, trace, strict, rounds):
             and not int(history[-1]['unsafe']), 'unverified cover')
     result['search_seconds'] = round(sum(float(r['seconds']) for r in history), 4)
     result['export_seconds'] = round(seconds - result['search_seconds'], 4)
+    result['incremental_rounds'] = sum(int(r['prefix_rows']) > 0 for r in history)
+    result['rows_eliminated'] = sum(int(r['rows']) - int(r['prefix_rows']) for r in history)
+    result['elimination_seconds'] = round(sum(float(r['elimination_seconds']) for r in history), 4)
+    result['projection_seconds'] = round(sum(float(r['projection_seconds']) for r in history), 4)
+    for i, r in enumerate(history):
+        if int(r['prefix_rows']):
+            require(i and not whole_pool and int(r['prefix_rows']) == int(history[i-1]['rows'])
+                    and int(r['kept_pivots']) == int(ranks[i-1][0]), 'invalid incremental prefix')
+        require(int(r['kept_pivots']) + int(r['new_pivots']) == int(ranks[i][0]),
+                'inconsistent pivot count')
     if trace:
+        result['coupled_seconds'] = float(re.search(r'^coupled replay seconds (\S+)$', log, re.M)[1])
+        if not joint_sources:
+            with (d/'lower.tsv').open() as f:
+                lower, = csv.DictReader(f, delimiter='\t')
+            result['lower'] = {k: float(v) if k.endswith('seconds') else int(v)
+                               for k, v in lower.items()}
+            require(0 <= int(lower['cache_hits']) <= int(lower['pivots']) <= int(lower['rows']),
+                    'invalid lower transfer')
         result['selected_ibps'] = len((d/'selection.txt').read_text().splitlines())
     return result
 
@@ -192,7 +241,12 @@ def export(work, stage, data, controls, backend, rr, threads):
 
 def run_family(work, args, points, code, name, rr, threads, executor):
     case = load_graph(args.input) if args.input else config(name)
-    stamp = digest(json.dumps([code, case, args.rounds], sort_keys=True).encode())
+    stamp = digest(json.dumps([code, case, args.rounds, args.whole_pool, args.joint_sources,
+                               args.no_lower_cache], sort_keys=True).encode())
+    cache = None
+    if not args.joint_sources and not args.no_lower_cache:
+        version = digest(json.dumps([code, P, points[0]], sort_keys=True).encode())
+        cache = (args.lower_cache or args.out/'.lower-cache')/version
     numeric = args.backend == 'numeric'
     root = args.out/name
 
@@ -204,7 +258,8 @@ def run_family(work, args, points, code, name, rr, threads, executor):
             require(path.is_dir(), f'no completed run at {path}')
 
         def stage(tmp):
-            return discover(work, tmp, case, xy, trace, numeric, args.rounds)
+            return discover(work, tmp, case, xy, trace, numeric, args.rounds,
+                            args.whole_pool, args.joint_sources, cache)
         report = checkpoint(path, tag, stage)
         require(verify(path, case, strict=numeric)['dimension'] == report['dimension'],
                 'inconsistent matrix')
@@ -228,6 +283,9 @@ def run_family(work, args, points, code, name, rr, threads, executor):
         return export(work, tmp, pairs[0][2], [(d, xy) for d, xy, _ in pairs],
                       args.backend, rr, threads)
     report = checkpoint(dest, tag, compute)
+    source, _, first = pairs[0]
+    if not args.verify_only and cache is not None and 'lower.cache' in first['sha256']:
+        publish_lower(cache, source/'lower.cache', first['sha256']['lower.cache'])
     print(f"{name} exact dimension={report['dimension']} "
           f"curvature=0/{report['exact_curvature_zeros']} backend={report['backend']}", flush=True)
 
@@ -244,9 +302,16 @@ def main():
     a.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1))
     a.add_argument('--rounds', type=int, default=32)
     a.add_argument('--out', type=Path, default=Path('runs'))
+    a.add_argument('--whole-pool', action='store_true', help='reorder all equations at every round')
+    a.add_argument('--joint-sources', action='store_true', help='solve pure lower rows with the coupled rows')
+    cache = a.add_mutually_exclusive_group()
+    cache.add_argument('--lower-cache', type=Path, help='share validated lower transfers across output roots')
+    cache.add_argument('--no-lower-cache', action='store_true', help='keep shared maps in memory only')
     a.add_argument('--verify-only', action='store_true')
     args = a.parse_args()
     args.out = args.out.resolve()
+    if args.lower_cache:
+        args.lower_cache = args.lower_cache.resolve()
     require(1 <= args.jobs <= 24 and args.rounds >= 1, 'invalid worker or round limit')
     names = ['custom'] if args.input else list(dict.fromkeys(args.case or FAMILIES))
     points = list(dict.fromkeys(map(tuple, args.point or POINTS)))

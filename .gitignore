@@ -24,3 +24,8 @@ plans/
 **/analytic/circuit.txt
 **/[0-9]*-[0-9]*/
 **/.lock
+
+**/.lower-cache/
+*.lower-map
+**/lower.cache
+**/lower.paths
